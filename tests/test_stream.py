@@ -203,3 +203,16 @@ def test_video_source_is_not_marked_audio(monkeypatch):
     stream._CACHE.clear()
     r = stream.resolve("http://site/v")
     assert r["is_audio"] is False and r["best_height"] == 720
+
+
+def test_unsupported_site_is_not_a_degradation():
+    from app import failures
+    stream._CACHE.clear()
+    failures.reset()
+    with patch("app.stream._extract", side_effect=RuntimeError("ERROR: Unsupported URL: https://watch.x.tv/e1")):
+        assert stream.resolve("https://watch.x.tv/e1") == {}
+    assert failures.active() == []               # es ese sitio, no «Ver online» roto
+    with patch("app.stream._extract", side_effect=RuntimeError("Sign in to confirm")):
+        stream.resolve("https://www.youtube.com/watch?v=abc")
+    assert len(failures.active()) == 1           # un fallo de verdad sigue avisando
+    failures.reset()

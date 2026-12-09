@@ -332,7 +332,10 @@ def resolve(url: str) -> dict:
             _CACHE[key] = (time.time(), r)      # solo éxitos; los fallos reintentan
             return r
         fail = fail or r                        # el primer fallo que diga algo
-    if not fail and err is not None:
+    # «Unsupported URL» es ese sitio, no yt-dlp roto: el usuario ya ve el
+    # error de ese enlace, y avisar de «Ver online» roto era una falsa alarma
+    # que se quedaba hasta reiniciar la app.
+    if not fail and err is not None and "unsupported url" not in str(err).lower():
         failures.warn_once("stream-resolve",
                            "yt-dlp no pudo resolver un enlace; «Ver online» "
                            "fallará hasta que se actualice o cambie el sitio", err)
