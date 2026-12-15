@@ -55,6 +55,7 @@ async function refreshAnki() {
   else if (s.reason === "squatted") { b.textContent = q + t("anki.squatted"); b.className = "badge err"; }
   else { b.textContent = q + t("anki.closed"); b.className = s.pending > 0 ? "badge pending" : "badge"; }
   b.dataset.reason = s.reason || "";
+  if (s.model) $("asb-model").textContent = s.model;   // en asbplayer se elige este
   refreshDegraded();
 }
 
@@ -139,7 +140,8 @@ $("port-dlg").addEventListener("close", async () => {
   toast(r.port ? t("ts.anki_port", r.port) : t("ts.anki_none"), r.port ? "ok" : "err");
   refreshAnki();
 });
-setInterval(async () => {
+// incrustada no: la ventana de LinguaMiner ya vacía la cola
+if (!EMBED) setInterval(async () => {
   await api("/api/anki/flush", { method: "POST" }).catch(() => {});
   refreshAnki();
 }, 15000);
@@ -171,6 +173,7 @@ function sourceBadge(s) {
   if (s.source_type === "youtube") return { t: "▶ YouTube", c: "yt" };
   if (s.source_type === "url") return { t: t("lib.link"), c: "st" };
   if (s.source_type === "text") return { t: t("lib.book"), c: "txt" };
+  if (s.source_type === "asbplayer") return { t: "Netflix", c: "tv" };
   return { t: t("lib.local"), c: "loc" };
 }
 
@@ -307,8 +310,11 @@ async function refreshOnboarding() {
     const dot = ok ? "ok" : (ONB_OPTIONAL.has(k) ? "opt" : "warn");
     return `<li class="${ok ? "ok" : ""}"><span><span class="onb-dot ${dot}"></span>${label}</span>${ok ? "" : `<small>${hint}</small>`}</li>`;
   }).join("");
-  // botón de descarga si falta el traductor o los diccionarios
-  const needsDl = !s.checks.translator || !s.checks.dictionary || !s.checks.forms;
+  // botón de descarga si falta algo que baja ese job: el traductor, los
+  // diccionarios o el modelo de spaCy (sin botón, quien perdía el modelo al
+  // recrear el venv no tenía cómo recuperarlo desde la app)
+  const needsDl = !s.checks.translator || !s.checks.dictionary || !s.checks.forms
+    || !s.checks.spacy;
   $("onb-download").hidden = !needsDl;
 }
 
@@ -440,6 +446,21 @@ function uploadWithProgress(url, fd) {
 
 // ---------- sesión ----------
 let PENDING_SEEK = 0;                    // reanudar / saltar desde búsqueda
+// El popup y el editor de tarjetas viven dentro del reproductor para verse
+// con el vídeo en pantalla completa (fuera del elemento a pantalla completa
+// no se pinta nada). Pero en el lector el reproductor está oculto, y ellos
+// con él: el popup se «abría» con 0×0 píxeles. Se mudan al lector y vuelven.
+const FLOATERS = ["card-panel", "word-pop"].map((id) => {
+  const el = $(id);
+  return { el, parent: el.parentNode, next: el.nextSibling };
+});
+function placeFloaters(inReader) {
+  for (const f of FLOATERS) {
+    if (inReader) $("reader").append(f.el);
+    else if (f.el.parentNode !== f.parent) f.parent.insertBefore(f.el, f.next);
+  }
+}
+
 async function openSession(sid, opts = {}) {
   const s = await api("/api/sessions/" + sid);
   SESSION = s; SEGS = s.transcript; STATUS = s.word_statuses || {};
@@ -460,8 +481,12 @@ async function openSession(sid, opts = {}) {
   SEGS.forEach((seg, i) => {
     if (seg.text_es && (seg.es_b || "es") === base) ES_CACHE[i] = seg.text_es;
   });
-  // las sesiones de texto no tienen vídeo: van al lector, no al reproductor
-  if (s.source_type === "text") {
+  // las sesiones de texto no tienen vídeo: van al lector, no al reproductor.
+  // Netflix (asbplayer) tampoco: el vídeo está en Chrome, aquí los subtítulos.
+  // Salvo incrustada sobre Netflix: ahí el reproductor maneja ese vídeo.
+  const lector = !EMBED && (s.source_type === "text" || s.source_type === "asbplayer");
+  placeFloaters(lector);
+  if (lector) {
     stopPlayback();                     // veníamos de un vídeo: apagarlo
     $("home").hidden = true; $("player").hidden = true; $("reader").hidden = false;
     $("reader-title").textContent = s.title || "";
@@ -470,6 +495,7 @@ async function openSession(sid, opts = {}) {
     $("reader-say").hidden = true;
     $("reader-auto").hidden = false;
     $("reader-auto-cb").checked = !!SETTINGS?.reader_mark_known;
+    $("reader-nf").hidden = !isNF();
     READ_PAGE = Math.floor((s.resume_pos || 0) / READ_PER_PAGE);
     if (opts.seg != null) READ_PAGE = Math.floor(opts.seg / READ_PER_PAGE);
     renderReader();
@@ -477,7 +503,9 @@ async function openSession(sid, opts = {}) {
   }
   $("home").hidden = true; $("player").hidden = false; $("reader").hidden = true;
   STALLS = [];
-  if (s.source_type === "stream") {
+  if (EMBED) {
+    PENDING_SEEK = 0;                   // Netflix ya reanuda solo: no se le mueve
+  } else if (s.source_type === "stream") {
     await loadStreamUrl(sid, 0);        // URL fresca (las de yt-dlp caducan)
   } else {
     $("quality-btn").hidden = true;
@@ -486,10 +514,12 @@ async function openSession(sid, opts = {}) {
   // preferencias por defecto de la configuración
   setDual(SETTINGS?.dual_default ?? DUAL);
   setAutopause(SETTINGS?.autopause_default ?? AUTOPAUSE);
-  const sp = SETTINGS?.speed_default ?? 1;
-  $("video").playbackRate = sp;
-  SPEED_IX = Math.max(0, SPEEDS.indexOf(sp));
-  $("speed-btn").textContent = sp + "×";
+  if (!EMBED) {                         // la velocidad de Netflix no se toca
+    const sp = SETTINGS?.speed_default ?? 1;
+    $("video").playbackRate = sp;
+    SPEED_IX = Math.max(0, SPEEDS.indexOf(sp));
+    $("speed-btn").textContent = sp + "×";
+  }
   renderSegs();
   renderOverlay();
   renderSeekMarks();
@@ -796,6 +826,7 @@ function toggleBrowser() {
   if (!p.hidden) scrollBrowserTo(CUR);
 }
 function toggleFullscreen() {
+  if (EMBED) { embedPost({ type: "cmd", op: "fullscreen" }); return; }   // la de Netflix
   const col = $("video-col");
   if (document.fullscreenElement) { document.exitFullscreen(); return; }
   if (col.classList.contains("fake-fs")) { col.classList.remove("fake-fs"); $("fs-btn").classList.remove("alt"); return; }
@@ -912,7 +943,7 @@ function renderSegs() {
   }).join("");
   for (const div of el.querySelectorAll(".seg")) {
     const i = +div.dataset.i;
-    div.querySelector(".time").onclick = () => { $("video").currentTime = SEGS[i].start + OFFSET; $("video").play(); };
+    div.querySelector(".time").onclick = () => { V.currentTime = SEGS[i].start + OFFSET; V.play(); };
     bindTokenEvents(div, i);
   }
 }
@@ -961,7 +992,8 @@ function scrollBrowserTo(i) {
 }
 
 // ---------- video ----------
-const V = $("video");
+// incrustada sobre Netflix, el «vídeo» es el de Netflix (ver embed.js)
+const V = EMBED ? new RemoteVideo() : $("video");
 V.addEventListener("click", () => { V.paused ? V.play() : V.pause(); });
 V.addEventListener("play", () => { $("play-btn").classList.add("alt"); RESUME = false; });
 V.addEventListener("pause", () => { $("play-btn").classList.remove("alt"); });
@@ -1011,7 +1043,7 @@ V.addEventListener("loadedmetadata", () => {
 // guardar la posición para reanudar (limitado a 1 vez / 5 s, y en pausa/salir)
 let LAST_SAVE = 0;
 function saveResume(force) {
-  if (!SESSION || !V.duration || V.currentTime < 1) return;
+  if (EMBED || !SESSION || !V.duration || V.currentTime < 1) return;   // Netflix lleva la suya
   const now = Date.now();
   if (!force && now - LAST_SAVE < 5000) return;
   LAST_SAVE = now;
@@ -1095,13 +1127,14 @@ V.addEventListener("timeupdate", () => {
   $("time-cur").textContent = fmtTime(t);
   const te = t - OFFSET;                 // tiempo en el reloj de los subtítulos
   const i = SEGS.findIndex((s) => te >= s.start && te <= s.end);
-  if (AUTOPAUSE && !V.paused && CUR >= 0 && i !== CUR) {
+  // mientras asbplayer graba una línea (la reproduce), nada de auto-pausa
+  if (AUTOPAUSE && !NF_CAPTURING && !V.paused && CUR >= 0 && i !== CUR) {
     V.pause();
     V.currentTime = Math.max(SEGS[CUR].end + OFFSET - 0.02, SEGS[CUR].start + OFFSET);
     return;
   }
   // condensado: en un hueco sin diálogo, saltar al inicio del próximo segmento
-  if (CONDENSED && !V.paused && !AUTOPAUSE && i < 0) {
+  if (CONDENSED && !NF_CAPTURING && !V.paused && !AUTOPAUSE && i < 0) {
     const nxt = SEGS.find((s) => s.start > te);
     if (nxt) { V.currentTime = nxt.start + OFFSET; }
     else if (te > SEGS[SEGS.length - 1].end) { V.pause(); }
@@ -1373,6 +1406,8 @@ function editFromPopup() {
 
 // minado en segundo plano: crea + envía a Anki sin panel ni pausa
 async function mineQuick(segIndex, selection, paraula_es = "", whole = false) {
+  // sobre Netflix, asbplayer graba la línea antes: la tarjeta sale con su audio
+  if (EMBED && !SEGS[segIndex]?.audio_file) await nfCapture(segIndex);
   toast(t("ts.card_making"));
   const r = await api("/api/cards/mine", {
     method: "POST",
@@ -1382,12 +1417,17 @@ async function mineQuick(segIndex, selection, paraula_es = "", whole = false) {
   if (r.error) { toast(errMsg(r), "err"); return; }
   if (r.word_status) STATUS[r.lema] = r.word_status;
   renderSegs(); renderOverlay(); updateComp(); refreshAnki();
-  toast(r.sent_now ? t("ts.card_sent", r.paraula) : t("ts.card_queued", r.paraula),
-        r.sent_now ? "ok" : "err");
+  if (r.duplicate) toast(t("ts.card_dup", r.paraula), "err");
+  else toast(r.sent_now ? t("ts.card_sent", r.paraula) : t("ts.card_queued", r.paraula),
+             r.sent_now ? "ok" : "err");
+  nfCardToast(r);
 }
 
 // ---------- minado ----------
 async function mine(segIndex, selection, padB = 0, padA = 0, extra = {}) {
+  // sobre Netflix, asbplayer graba antes la línea (la reproduce una vez, con
+  // la capa escondida): el editor se abre ya con su audio y su imagen
+  if (EMBED && !SEGS[segIndex]?.audio_file) await nfCapture(segIndex);
   V.pause();
   PAD = { b: padB, a: padA };
   toast(t("ts.card_making"));
@@ -1404,6 +1444,12 @@ async function mine(segIndex, selection, padB = 0, padA = 0, extra = {}) {
   $("c-paraula-es").value = extra.chosen || p.paraula_es;
   $("c-frase").value = p.frase;
   $("c-frase-es").value = p.frase_es;
+  // ⏪+ / +⏩ rehacen la vista previa: lo que ya escribiste se queda
+  if (!padB && !padA) {
+    $("c-definicio").value = p.definicio || "";
+    $("c-exemples").value = p.exemples || "";
+    $("c-notes").value = "";
+  }
   $("c-meta").textContent = whole ? p.font
     : `${p.headword || p.lema} · ${p.pos} · ${p.freq_rank} (zipf ${p.freq_zipf.toFixed(1)}) · ${p.font}`;
   $("senses").innerHTML = p.senses.map((s) =>
@@ -1435,6 +1481,8 @@ async function sendCard() {
     paraula: $("c-paraula").value, lema: CARD.lema, pos: CARD.pos,
     paraula_es: $("c-paraula-es").value,
     frase: $("c-frase").value, frase_es: $("c-frase-es").value,
+    definicio: $("c-definicio").value, exemples: $("c-exemples").value,
+    notes: $("c-notes").value,
     freq_rank: CARD.freq_rank, audio_file: CARD.audio_file,
     image_file: CARD.image_file, font: CARD.font,
   };
@@ -1445,7 +1493,9 @@ async function sendCard() {
   renderOverlay();
   updateComp();
   refreshAnki();
-  toast(r.sent_now ? t("ts.card_added") : t("ts.card_queue"), r.sent_now ? "ok" : "err");
+  if (r.duplicate) toast(t("ts.card_dup", body.paraula), "err");
+  else toast(r.sent_now ? t("ts.card_added") : t("ts.card_queue"), r.sent_now ? "ok" : "err");
+  nfCardToast(r);
 }
 $("c-send").onclick = sendCard;
 
@@ -1553,7 +1603,13 @@ document.addEventListener("keydown", (e) => {
     else { HIDE_CA = !HIDE_CA; renderOverlay(); }
   }
   else if (act === "browser") toggleBrowser();
-  else if (act === "copy" && CUR >= 0) { navigator.clipboard.writeText(SEGS[CUR].text).then(() => toast(t("ts.copied"), "ok")); }
+  else if (act === "copy" && CUR >= 0) {
+    // incrustada y con el foco en Netflix, el portapapeles lo escribe esa página
+    if (EMBED && !document.hasFocus()) {
+      embedPost({ type: "cmd", op: "copy", text: SEGS[CUR].text });
+      toast(t("ts.copied"), "ok");
+    } else navigator.clipboard.writeText(SEGS[CUR].text).then(() => toast(t("ts.copied"), "ok"));
+  }
   else if (act === "mine") {
     const inPop = POP && !$("word-pop").hidden;
     // con la frase entera en el popup (↑), Q la manda y ⇧Q abre el editor
@@ -1728,6 +1784,8 @@ function applySettings() {
   setUILang(SETTINGS.ui_lang || "auto");         // "auto" → idioma del navegador
   $("set-ui-lang").value = SETTINGS.ui_lang || "auto";
   $("set-card-layout").value = SETTINGS.card_layout || "reading";
+  $("set-card-sentences").value = String(SETTINGS.card_sentences || 1);
+  $("set-card-examples").value = String(SETTINGS.card_examples ?? 2);
   // El servidor no ve navigator.languages, así que resuelve "auto" como inglés.
   // En el primer arranque fijamos aquí el valor real: solo quien tenga la
   // interfaz en español traduce a español.
@@ -1746,6 +1804,10 @@ function applySettings() {
   $("set-online").checked = SETTINGS.online_enabled;
   $("set-audio-trim").checked = SETTINGS.audio_trim;
   $("set-port").value = SETTINGS.anki_port ?? "";
+  // puente con asbplayer: siempre 127.0.0.1 (el /ankiconnect solo atiende al equipo anfitrión)
+  $("asb-url").textContent = `http://127.0.0.1:${location.port || 80}/ankiconnect`;
+  $("asb-ws").textContent = `ws://127.0.0.1:${location.port || 80}/ws`;
+  nfState(NF_CONNECTED);
   // idioma: el selector solo aparece cuando hay más de un perfil activable
   const langs = (SETTINGS.languages || []).filter((l) => l.available);
   $("set-lang-section").hidden = langs.length <= 1;
@@ -2044,6 +2106,14 @@ $("set-deck").onchange = async () => {
   await api("/api/anki/deck", { method: "POST", body: JSON.stringify({ deck: $("set-deck").value }) });
   toast(t("ts.deck", $("set-deck").value), "ok");
 };
+$("asb-ws-copy").onclick = () => {
+  navigator.clipboard?.writeText($("asb-ws").textContent)
+    .then(() => toast(t("ts.link_copied"), "ok"));
+};
+$("asb-copy").onclick = () => {
+  navigator.clipboard?.writeText($("asb-url").textContent)
+    .then(() => toast(t("ts.link_copied"), "ok"));
+};
 $("set-port").onchange = async () => {
   const v = $("set-port").value.trim();
   const r = await api("/api/anki/port", { method: "POST", body: JSON.stringify({ port: v === "" ? null : parseInt(v, 10) }) });
@@ -2063,6 +2133,8 @@ $("set-ipa").onchange = () => saveSettings({ ipa_enabled: $("set-ipa").checked }
 $("set-online").onchange = () => saveSettings({ online_enabled: $("set-online").checked });
 $("set-ui-lang").onchange = () => saveSettings({ ui_lang: $("set-ui-lang").value });
 $("set-card-layout").onchange = () => saveSettings({ card_layout: $("set-card-layout").value });
+$("set-card-sentences").onchange = () => saveSettings({ card_sentences: parseInt($("set-card-sentences").value, 10) });
+$("set-card-examples").onchange = () => saveSettings({ card_examples: parseInt($("set-card-examples").value, 10) });
 $("set-audio-trim").onchange = () => saveSettings({ audio_trim: $("set-audio-trim").checked });
 $("set-language").onchange = async () => {
   await saveSettings({ language: $("set-language").value });
@@ -2202,19 +2274,21 @@ function renderReader() {
   // libro. Cada frase mantiene su propio <span> para poder minarla.
   let html = "", parAbierto = null;
   frases.forEach((seg, k) => {
-    const np = seg.para ?? (desde + k);
+    const np = isNF() ? desde + k : (seg.para ?? (desde + k));
     if (np !== parAbierto) {
       if (parAbierto !== null) html += "</p>";
-      html += '<p class="rd-p">';
+      html += isNF() ? '<p class="rd-p nf">' : '<p class="rd-p">';
       parAbierto = np;
     }
-    html += `<span class="rd-s" data-i="${desde + k}">${tokenHtml(seg)}</span> `;
+    html += (isNF() ? nfStamp(seg, desde + k) : "")
+      + `<span class="rd-s" data-i="${desde + k}">${tokenHtml(seg)}</span> `;
   });
   if (parAbierto !== null) html += "</p>";
   $("reader-page").innerHTML = html;
   for (const fr of $("reader-page").querySelectorAll(".rd-s")) {
     bindTokenEvents(fr, Number(fr.dataset.i));
   }
+  bindNfStamps();
   $("reader-pos").textContent = `${READ_PAGE + 1} / ${total}`;
   $("reader-fill").style.width = ((READ_PAGE + 1) / total * 100) + "%";
   $("reader-prev").disabled = READ_PAGE === 0;
@@ -2241,8 +2315,9 @@ function renderSentence() {
   const caja = $("reader-page");
   caja.classList.add("one");
   if (!seg) { caja.innerHTML = ""; return; }
-  caja.innerHTML = `<p class="rd-p rd-one"><span class="rd-s" data-i="${READ_ONE}">`
-    + tokenHtml(seg) + "</span></p>";
+  caja.innerHTML = `<p class="rd-p rd-one">${isNF() ? nfStamp(seg, READ_ONE) : ""}`
+    + `<span class="rd-s" data-i="${READ_ONE}">` + tokenHtml(seg) + "</span></p>";
+  bindNfStamps();
   bindTokenEvents(caja.querySelector(".rd-s"), READ_ONE);
   const total = SEGS.length || 1;
   $("reader-pos").textContent = `${READ_ONE + 1} / ${total}`;
@@ -2272,6 +2347,7 @@ function setReaderMode(frase) {
 async function saySentence() {
   const i = readerOne() ? READ_ONE : -1;
   if (i < 0 || !SEGS[i]) return;
+  if (isNF()) { nfSeek(i); return; }   // la voz es la de la serie, en Netflix
   const btn = $("reader-say");
   btn.disabled = true;
   try {
@@ -2464,5 +2540,100 @@ $("rec-chip").onclick = () => nextRec();
 
 // ---------- init ----------
 loadSettings();
-loadSessions();
+if (!EMBED) loadSessions();             // incrustada no hay biblioteca que pintar
 refreshAnki();
+
+// ---------- Netflix (asbplayer) ----------
+// asbplayer, conectado por WebSocket, es la grabadora: el vídeo sigue en
+// Chrome y aquí están los subtítulos del episodio. Su API no dice en qué
+// segundo va el vídeo, así que la línea que acabas de oír llega con
+// Ctrl+Shift+Z en Netflix: el servidor la captura (audio e imagen) y aquí se
+// salta a ella para elegir la palabra.
+const isNF = () => SESSION?.source_type === "asbplayer";
+let NF_AFTER = -1, NF_CONNECTED = false;
+
+function nfStamp(seg, i) {
+  const cap = seg.audio_file ? " cap" : "";
+  return `<button class="rd-ts${cap}" data-i="${i}" title="${esc(t("rd.nf_seek"))}">`
+    + `${seg.audio_file ? "🎬 " : ""}${fmtTime(seg.start)}</button>`;
+}
+
+function bindNfStamps() {
+  for (const b of $("reader-page").querySelectorAll(".rd-ts"))
+    b.onclick = (ev) => { ev.stopPropagation(); nfSeek(Number(b.dataset.i)); };
+}
+
+async function nfSeek(i) {
+  const r = await api("/api/asbplayer/seek", { method: "POST",
+    body: JSON.stringify({ session_id: SESSION.id, segment_index: i }) }).catch(() => null);
+  if (r?.error) toast(errMsg(r), "err");
+}
+
+function nfState(on) {
+  NF_CONNECTED = on;
+  const el = $("asb-ws-state");
+  if (!el) return;
+  el.textContent = on ? t("set.asb_ws_on") : t("set.asb_ws_off");
+  el.classList.toggle("on", on);
+}
+
+function nfCardToast(r) {
+  const k = { requested: "ts.nf_recording", offline: "ts.nf_offline",
+              pending: "ts.nf_pending" }[r?.netflix];
+  if (k) setTimeout(() => toast(t(k), k === "ts.nf_recording" ? "ok" : "err"), 1400);
+}
+
+async function openNetflix(name = null) {
+  if (!NF_CONNECTED) { toast(t("ts.nf_connect"), "err"); return; }
+  toast(t("ts.nf_loading"));
+  const r = await api("/api/asbplayer/open", { method: "POST",
+    body: JSON.stringify({ name }) }).catch(() => null);
+  if (!r || r.error) { toast(errMsg(r, t("err.asb_offline")), "err"); return; }
+  openSession(r.session_id);
+}
+$("nf-btn").onclick = () => openNetflix();
+$("reader-nf").onclick = () => {
+  const mp = SESSION?.media_path || "";
+  openNetflix(mp.includes(":") ? mp.slice(mp.indexOf(":") + 1) : null);
+};
+
+function flashLine(i) {
+  const p = $("reader-page").querySelector(`.rd-s[data-i="${i}"]`)?.closest(".rd-p");
+  if (!p) return;
+  p.classList.add("rd-flash");
+  p.scrollIntoView({ block: "center", behavior: "smooth" });
+  setTimeout(() => p.classList.remove("rd-flash"), 2600);
+}
+
+async function nfJump(e) {
+  if (e.track_lang) toast(t("ts.nf_lang", e.track_lang), "err");
+  // no se interrumpe un vídeo de LinguaMiner ni una tarjeta a medio editar
+  const playing = SESSION && !isNF() && !$("player").hidden && !V.paused;
+  if (playing || !$("card-panel").hidden) { toast(t("ts.nf_line", e.title), "ok"); return; }
+  if (SESSION?.id === e.session_id) {
+    const s = await api("/api/sessions/" + e.session_id);
+    SESSION = s; SEGS = s.transcript; STATUS = s.word_statuses || STATUS;
+  } else {
+    await openSession(e.session_id, { seg: e.segment_index });
+  }
+  if (readerOne()) READ_ONE = e.segment_index;
+  else READ_PAGE = Math.floor(e.segment_index / READ_PER_PAGE);
+  renderReader();
+  flashLine(e.segment_index);
+  toast(t("ts.nf_pick"), "ok");
+}
+
+async function pollNetflix() {
+  const r = await api("/api/asbplayer/events?after=" + NF_AFTER).catch(() => null);
+  if (!r) return;
+  if (r.connected !== NF_CONNECTED) nfState(!!r.connected);
+  const first = NF_AFTER < 0;
+  NF_AFTER = r.last;
+  // las líneas que graba el overlay sobre Netflix no hacen saltar esta ventana
+  const loud = r.events.filter((e) => !e.quiet);
+  if (!first && loud.length) nfJump(loud[loud.length - 1]);
+}
+if (!EMBED) {                           // incrustada, el overlay ya sigue al vídeo
+  setInterval(pollNetflix, 1500);
+  pollNetflix();
+}

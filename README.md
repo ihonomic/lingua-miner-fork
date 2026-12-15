@@ -35,7 +35,20 @@ language, plus where it came from and how common the word is.
 - 🖱️ **One-click mining**: click any subtitle word (or drag to select an
   expression) → editable Anki card with segment audio (ffmpeg-trimmed), video
   frame, sentence + translation, and the word's Wiktionary definition on the
-  back.
+  back. The card takes the whole sentence even when the subtitles split it
+  across lines, and under ⚙️ *Anki → Card context* you can add the sentence
+  before (and after) for more context.
+- 📝 **Room for more on the back**: the editor shows the definition (editable),
+  up to 3 other sentences with the same word from your own videos and books
+  (⚙️ *Anki → Examples from your videos*), and a free **Notes** field for
+  whatever you want to remember.
+- 🍿 **Netflix with LinguaMiner's subtitles**: Netflix can't be downloaded
+  (DRM), so LinguaMiner works on top of it, like Language Reactor. The
+  *LinguaMiner for Netflix* extension (in [`extension/`](extension)) shows
+  LinguaMiner's line over the video, with the usual popup, colours and player
+  keys, and the free [asbplayer](https://github.com/asbplayer/asbplayer)
+  extension records each line's audio and image for the cards.
+  [How to set it up](docs/netflix.md).
 - 👂 **Listening cards**: under ⚙️ *Anki → Card front* you can put only the
   image and the audio on the front, so you answer by ear instead of by
   reading; the text waits on the back.
@@ -156,9 +169,11 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 .\run.bat
 ```
 
-The installer creates the venv (Python 3.12) and downloads the translator,
-dictionary and spaCy model. The Whisper model (~3 GB) downloads itself the
-first time you transcribe. App data lives in your OS's standard folder
+The installer creates the venv (Python 3.12). When the app first opens and you
+pick a language, it downloads that language's translator, dictionaries and
+spaCy model. The Whisper model (~3 GB) downloads itself the first time you
+transcribe. App data, downloaded models included, lives outside the venv, in
+your OS's standard folder
 (`Application Support` on Mac, `AppData\Roaming` on Windows,
 `~/.local/share` on Linux).
 

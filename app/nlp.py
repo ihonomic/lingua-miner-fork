@@ -24,7 +24,9 @@ _NLPS: dict = {}   # modelo spaCy por idioma
 # v2: is_word estricto (fuera números y tokens con puntuación interna) + ws.
 # v3: verbos separables del alemán («fängt … an» → «anfangen»).
 # v4: infinitivos alemanes comprobados («komm» → «kommen»).
-TOK_VERSION = 4
+# v5: se vuelve a traducir la línea con palabras escritas sin sus acentos
+#     («Adeu» → «Adéu»): su traducción guardada dejaba la palabra tal cual.
+TOK_VERSION = 5
 
 _POS_EQ = {("VERB", "AUX"), ("AUX", "VERB")}
 
@@ -64,20 +66,28 @@ def _head_morpheme(lemma: str) -> str:
     return lemma
 
 
+_UNSET = object()
+
+
 def _spacy():
-    from . import languages
+    from . import languages, spacy_models
     code = languages.active_code()
-    if code not in _NLPS:
-        try:
-            import spacy
-            # El parser solo hace falta para unir la partícula separable con
-            # su verbo; cuesta ~0,3 ms por frase.
-            off = (["ner"] if languages.PROFILES[code].get("separable_particles")
-                   else ["parser", "ner"])
-            _NLPS[code] = spacy.load(languages.PROFILES[code]["spacy"], disable=off)
-        except Exception:
-            _NLPS[code] = None
-    return _NLPS[code]
+    # get() y no `in` + []: forget_models() puede vaciar el dict desde el
+    # hilo del job de descarga mientras otra petición tokeniza
+    model = _NLPS.get(code, _UNSET)
+    if model is _UNSET:
+        prof = languages.PROFILES[code]
+        # El parser solo hace falta para unir la partícula separable con su
+        # verbo; cuesta ~0,3 ms por frase.
+        off = ["ner"] if prof.get("separable_particles") else ["parser", "ner"]
+        model = _NLPS[code] = spacy_models.load(prof["spacy"], disable=off)
+    return model
+
+
+def forget_models() -> None:
+    """Olvida los modelos cargados y los que faltaban: tras bajar uno, la
+    siguiente frase ya lo usa, sin reiniciar la app."""
+    _NLPS.clear()
 
 
 def freq_badge(zipf_value: float) -> str:

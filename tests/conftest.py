@@ -31,6 +31,9 @@ def no_wikdict_download(monkeypatch):
     from app import languages, nouns, wikdict
     seeded = {(c, b): None for c in languages.PROFILES for b in ("es", "en")}
     monkeypatch.setattr(wikdict, "_CONS", seeded)
+    # el índice sin acentos se hace con las conexiones de _CONS: el de otro
+    # test no puede quedarse
+    monkeypatch.setattr(wikdict, "_FOLDS", {})
     # ni la tabla de sustantivos alemanes (~20 MB)
     monkeypatch.setattr(nouns, "_CONS", {c: None for c in languages.PROFILES})
 
@@ -63,3 +66,14 @@ def isolated_downloads(monkeypatch, tmp_path):
     d = tmp_path / "downloads"
     d.mkdir(exist_ok=True)
     monkeypatch.setattr(config, "DL_DIR", d)
+
+
+@pytest.fixture(autouse=True)
+def isolated_spacy_models(monkeypatch, tmp_path):
+    """Los modelos de spaCy que baja la app viven en su carpeta de datos: los
+    tests no cargan los del usuario ni escriben allí, ni salen a GitHub (el
+    puerto 9 rechaza la conexión al momento)."""
+    from app import config
+    monkeypatch.setattr(config, "SPACY_DIR", tmp_path / "spacy")
+    monkeypatch.setattr(config, "SPACY_COMPAT_URL", "http://127.0.0.1:9/compatibility.json")
+    monkeypatch.setattr(config, "SPACY_DOWNLOAD_URL", "http://127.0.0.1:9/download")

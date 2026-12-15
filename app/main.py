@@ -11,13 +11,16 @@ from pathlib import Path
 from urllib.parse import unquote as url_unquote
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, File, Request, UploadFile
+from fastapi import FastAPI, File, Request, UploadFile, WebSocket
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import (
     anki,
+    ankiproxy,
+    asbws,
     config,
     db,
     dictionary,
@@ -33,6 +36,7 @@ from . import (
     piper_tts,
     sample,
     share,
+    spacy_models,
     stream,
     subs,
     textimport,
@@ -118,6 +122,12 @@ async def no_stale_ui(request, call_next):
     p = request.url.path
     if p == "/" or p.endswith((".html", ".js", ".css")):
         resp.headers["Cache-Control"] = "no-cache"
+    if p == "/" or p.endswith(".html"):
+        # el overlay de Netflix mete la app en un iframe (extensión → Netflix);
+        # ninguna otra web puede enmarcarla para engañar con clics
+        resp.headers["Content-Security-Policy"] = "frame-ancestors " + " ".join(
+            ["'self'", "chrome-extension:", "https://www.netflix.com",
+             *config.EMBED_ORIGINS])
     return resp
 
 
@@ -134,6 +144,10 @@ _ADMIN_POSTS = {
     "/api/sessions/text",
     "/api/sessions/sample",
     "/api/update/apply", "/api/words/seed-anki",
+    # el puente de asbplayer llega a tu colección de Anki entera
+    "/ankiconnect",
+    # crear sesiones y mover el Netflix del anfitrión
+    "/api/asbplayer/open", "/api/asbplayer/seek", "/api/asbplayer/capture",
 }
 
 
@@ -284,9 +298,92 @@ def _word_info(selection: str, sentence: str) -> dict:
         if si["separable"] or lemma != selection.strip().lower():
             headword = lemma
         word_es = _verb_es(lemma, si["separable"])
+    if not word_es:
+        # «Adeu» por «adéu»: la glosa y la traducción salen de la entrada con
+        # acento. La clave del estado de la palabra sigue siendo el lema.
+        entry = _respelled(pos, key, lemma, selection)
+        if entry:
+            key, word_es = entry, translate.translate(entry)
     word_es = word_es or _word_es(selection, lemma)
     return {"lemma": lemma, "pos": pos, "headword": headword,
             "gloss_key": key, "word_es": word_es}
+
+
+def _respelled(pos: str, *terms: str, only_one: bool = False) -> str:
+    """La entrada de una palabra escrita sin sus acentos: «Adeu» → «adéu».
+
+    Netflix escribe «Adeu», el diccionario solo conoce «adéu», y el
+    traductor, con la palabra sin acento, se inventaba «adeo». Una palabra
+    que existe no se toca: «te» tiene entrada y no pasa a «té», y «més» no
+    tiene glosas pero sí está en el bidix (ver _known_word). Si hay varias
+    («italia»: «italià» e «itàlia»), gana la de la categoría de la palabra y,
+    si no, la más frecuente; con only_one, ninguna. Si el diccionario falla,
+    '': todo se hace como antes."""
+    terms = tuple(t for t in dict.fromkeys(terms) if t)
+    want = _GLOSS_POS.get(pos or "", set())
+    try:
+        if any(wikdict.lookup(t, limit=1) for t in terms):
+            return ""
+        cands = next((c for t in terms if (c := wikdict.respellings(t))), [])
+        if not cands or (only_one and len(cands) > 1) or _known_word(*terms):
+            return ""
+        return max(cands, key=lambda w: (
+            any(p in want for _, p in wikdict.lookup(w, limit=12)), nlp.zipf(w)))
+    except Exception:                                  # noqa: BLE001
+        return ""
+
+
+def _known_word(*terms: str) -> bool:
+    """La palabra existe aunque no tenga glosas.
+
+    El diccionario de glosas del catalán tiene unas 3.200 palabras: le faltan
+    «més», «placa» o «sòl», que tienen gemela con acento («mes», «plaça»,
+    «sol»), y sin esto pasaban a ser esas. El bidix de Apertium las conoce.
+    Como va por lemas, cuentan todos los de la forma en el diccionario de
+    formas («salva» → «salvar»), sin el número con que Softcatalà distingue
+    los homógrafos («angles» → «angle1»)."""
+    lemmas = set(terms)
+    for t in terms:
+        lemmas |= {lemma for lemma, _ in forms.lookup(t)}
+    lemmas = {re.sub(r"\d+$", "", x.lower()) for x in lemmas}
+    d = _dict()
+    return any(d.lookup(x) or wikdict.lookup(x, limit=1) for x in lemmas if x)
+
+
+# Palabras del texto: letras, con el punt volat dentro («pel·lícula»); los
+# apóstrofos y guiones las separan («D'acord» → «D», «acord»).
+_LETTERS = re.compile(r"[^\W\d_]+(?:·[^\W\d_]+)*")
+
+
+def _same_case(word: str, like: str) -> str:
+    if len(like) > 1 and like.isupper():
+        return word.upper()
+    return word[:1].upper() + word[1:] if like[:1].isupper() else word
+
+
+def _respell_text(text: str) -> str:
+    """El texto con las palabras escritas sin sus acentos corregidas.
+
+    El traductor deja «Adeu» tal cual («D'acord. Adeu.» → «De acuerdo.
+    Adeu.»); con «Adéu» dice «Adiós». Solo se cambia la que no existe y tiene
+    una única entrada con acentos: «Italia» podría ser «italià» o «itàlia» y
+    se queda como está."""
+    try:
+        maybe = wikdict.respellable({m.group(0) for m in _LETTERS.finditer(text)})
+    except Exception:                                  # noqa: BLE001
+        return text
+
+    def fix(m: re.Match) -> str:
+        w = m.group(0)
+        entry = _respelled("", w, only_one=True) if w in maybe else ""
+        return _same_case(entry, w) if entry else w
+    return _LETTERS.sub(fix, text) if maybe else text
+
+
+def _sentence_es(text: str) -> str:
+    """translate.sentence() con las palabras escritas sin sus acentos ya
+    corregidas (ver _respell_text). La línea original no cambia."""
+    return translate.sentence(_respell_text(text))
 
 
 def _noun_es(lemma: str, genus: str) -> str:
@@ -361,7 +458,7 @@ def _segment_es(sid: str, idx: int) -> str:
     # que es lo que eran las traducciones históricas); otra base lo invalida
     if segs[idx].get("text_es") and segs[idx].get("es_b", "es") == base:
         return segs[idx]["text_es"]
-    es = translate.sentence(segs[idx]["text"])
+    es = _sentence_es(segs[idx]["text"])
     with db.LOCK:
         s2 = db.get_session(CON, sid)
         if not s2:
@@ -390,6 +487,9 @@ DEFAULT_SETTINGS = {
     # "auto" = el navegador decide (i18n.js); quien ya tenga un idioma guardado
     # lo conserva, esto solo afecta a instalaciones nuevas
     "audio_trim": False, "ui_lang": "auto", "base_language": "auto",
+    # oraciones por tarjeta: 1 = la de la palabra; 2 = + la anterior; 3 = + la siguiente
+    "card_sentences": 1,
+    "card_examples": 2,
     # zipf mínimo para recomendar una palabra (0-7). Solo se recomiendan
     # palabras frecuentes y que no sean nombres propios (nivel de vocabulario).
     "rec_min_zipf": 3.5,
@@ -447,7 +547,6 @@ def health():
 
 def _setup_checks() -> dict:
     """Estado de preparación para el asistente de primer arranque."""
-    import importlib.util
     import shutil
     prof = languages.profile()
     dl = config.MODELS_DIR
@@ -458,7 +557,7 @@ def _setup_checks() -> dict:
     return {
         "ffmpeg": media.ffmpeg_available(),   # PATH o binario estático descargable
         "espeak": bool(shutil.which("espeak-ng") or shutil.which("espeak")),
-        "spacy": importlib.util.find_spec(prof["spacy"]) is not None,
+        "spacy": spacy_models.available(prof["spacy"]),
         "translator": translate.is_downloaded(),
         "forms": not prof.get("forms_url")
                  or (dl / "forms.sqlite").exists()
@@ -496,19 +595,19 @@ def setup_status():
 def setup_download():
     """Pre-descarga traductor + diccionarios (evita la sorpresa del primer uso)."""
     def work(jid):
-        import importlib.util
         prof = languages.profile()
-        if importlib.util.find_spec(prof["spacy"]) is None:
+        if not spacy_models.available(prof["spacy"]):
             jobs.set_progress(jid, 0.05, f"Modelo lingüístico {prof['name']}…",
                               key="job.spacy", args=(prof["name"],))
             try:
-                import spacy.cli
-                spacy.cli.download(prof["spacy"])
-            except (Exception, SystemExit) as e:
-                # spacy.cli.download acaba en sys.exit(1) cuando falla la
-                # descarga, y SystemExit no es Exception: sin atraparlo, un
-                # modelo que no baja se llevaba por delante TODO el job de
-                # setup (traductor y diccionarios incluidos)
+                # A la carpeta de datos, no al venv: `uv sync` y recrear el
+                # venv se llevaban los que instalaba `spacy download`
+                spacy_models.install(prof["spacy"])
+                nlp.forget_models()
+            except Exception as e:
+                # Es opcional: sin él se sigue con el tokenizador regex. Que
+                # no baje no puede llevarse por delante el job entero
+                # (traductor y diccionarios incluidos).
                 _log.warning("modelo spaCy %s no disponible: %s — sigo con el "
                              "tokenizador regex", prof["spacy"], e)
         jobs.set_progress(jid, 0.1, "Descargando el traductor…",
@@ -645,6 +744,10 @@ def session_detail(sid: str):
                 clean = subs.strip_annotations(re.sub(r"\s+sub\d+$", "", seg["text"]))
                 seg["text"] = clean or seg["text"]
             seg["tokens"] = nlp.tokenize(seg["text"])
+            if seg.get("text_es") and _respell_text(seg["text"]) != seg["text"]:
+                # traducida con «Adeu» tal cual: el frontend la vuelve a pedir
+                seg.pop("text_es")
+                seg.pop("es_b", None)
         db.update_transcript(CON, sid, json.dumps(s["transcript"]),
                              s["model_size"], s["srt_source"],
                              nlp.TOK_VERSION)
@@ -1179,7 +1282,11 @@ def _definition(selection: str, lemma: str, pos: str) -> str:
     El popup las enseñaba («clipping of Trabant (East German make of car)»)
     pero no llegaban a Anki, y el traductor no sabe de palabras así: «Trabi»
     salía como «Trabi»."""
-    import html
+    return _html_lines(_definition_text(selection, lemma, pos))
+
+
+def _definition_text(selection: str, lemma: str, pos: str) -> str:
+    """Las glosas, una por línea: lo que se ve (y se puede editar) en el editor."""
     try:
         # En alemán el lema de spaCy falla con los plurales («handschuhe»);
         # la tabla de sustantivos da la entrada del diccionario («Handschuh»).
@@ -1187,10 +1294,13 @@ def _definition(selection: str, lemma: str, pos: str) -> str:
         glosses = ((wikdict.lookup(hit[0], limit=12) if hit else [])
                    or wikdict.lookup(lemma, limit=12)
                    or wikdict.lookup(selection, limit=12))
+        if not glosses:                                # «Adeu» → las de «adéu»
+            entry = _respelled(pos, hit[0] if hit else "", lemma, selection)
+            glosses = wikdict.lookup(entry, limit=12) if entry else []
     except Exception:                                  # noqa: BLE001
         return ""
     glosses = _rank_glosses(glosses, pos, (lemma, selection))
-    return "<br>".join(html.escape(g) for g, _ in glosses)
+    return "\n".join(g.replace("\n", " ") for g, _ in glosses)
 
 
 @app.post("/api/lookup")
@@ -1206,7 +1316,7 @@ def lookup(req: LookupReq):
     if req.session_id and req.segment_index >= 0:
         sentence_es = _segment_es(req.session_id, req.segment_index)
     if not sentence_es and req.sentence:
-        sentence_es = translate.sentence(req.sentence)
+        sentence_es = _sentence_es(req.sentence)
     # las glosas ya no dependen del español: wikdict elige el extracto del
     # Wikcionario que toque según la base activa (es o en)
     glosses = (wikdict.lookup(info["gloss_key"], limit=12)
@@ -1329,12 +1439,99 @@ def translate_segment(sid: str, idx: int):
 
 # ---------- cards ----------
 
+# Fin de oración: el signo final, con comillas o paréntesis detrás si los hay.
+# «...» no cuenta: en subtítulos marca que la frase sigue en la línea siguiente.
+_SENT_END = re.compile(r'[.!?。！？]["»”’)\]]*\s*$')
+_MAX_LINES_PER_SENTENCE = 4     # subtítulos automáticos: no traen puntuación
+_MAX_PAUSE = 2.0                # una pausa así ya es otra frase, diga lo que diga el punto
+_MAX_CONTEXT_SECS = 30.0
+
+
+def _ends_sentence(text: str) -> bool:
+    t = (text or "").rstrip()
+    return bool(_SENT_END.search(t)) and not t.endswith(("...", "…"))
+
+
+def _sentence_bounds(segs: list, idx: int) -> tuple[int, int]:
+    """(primera, última) línea de la oración que contiene la línea idx.
+
+    Una línea de subtítulo no es una oración: ZDF parte «Die Imkerei ist
+    eine Kunst, die meist von Generation zu» / «Generation weitergegeben
+    wird.», y la tarjeta se quedaba con media frase. Si en unas pocas líneas
+    no aparece el final (subtítulos automáticos, sin puntuación), se queda
+    con la línea sola."""
+    def joined(a, b):        # ¿b sigue a a sin pausa?
+        return segs[b]["start"] - segs[a]["end"] <= _MAX_PAUSE
+    lo = idx
+    while (lo > 0 and idx - lo < _MAX_LINES_PER_SENTENCE - 1 and joined(lo - 1, lo)
+           and not _ends_sentence(segs[lo - 1]["text"])):
+        lo -= 1
+    if lo > 0 and joined(lo - 1, lo) and not _ends_sentence(segs[lo - 1]["text"]):
+        lo = idx                                   # no se encontró el inicio
+    hi = idx
+    while (hi < len(segs) - 1 and hi - lo < _MAX_LINES_PER_SENTENCE - 1
+           and joined(hi, hi + 1) and not _ends_sentence(segs[hi]["text"])):
+        hi += 1
+    if hi < len(segs) - 1 and joined(hi, hi + 1) and not _ends_sentence(segs[hi]["text"]):
+        hi = idx                                   # no se encontró el final
+    return lo, hi
+
+
+def _context_range(segs: list, idx: int, sentences: int = 1,
+                   pad_before: int = 0, pad_after: int = 0) -> tuple[int, int]:
+    """Líneas que entran en la tarjeta: la oración de la palabra y, según el
+    ajuste «card_sentences», la anterior (2) y la siguiente (3). Los ⏪+ / +⏩
+    del editor añaden una línea más por cada pulsación.
+
+    Hay quien estudia con dos oraciones por tarjeta para entender el
+    contexto (lo pidieron en Reddit, así lo hacían en Yomitan)."""
+    lo, hi = _sentence_bounds(segs, idx)
+    if sentences >= 2 and lo > 0:
+        lo = _sentence_bounds(segs, lo - 1)[0]
+    if sentences >= 3 and hi < len(segs) - 1:
+        hi = _sentence_bounds(segs, hi + 1)[1]
+    # que el contexto automático no se coma medio episodio
+    while segs[hi]["end"] - segs[lo]["start"] > _MAX_CONTEXT_SECS and (lo < idx or hi > idx):
+        if hi > idx and (hi - idx >= idx - lo):
+            hi -= 1
+        else:
+            lo += 1
+    return max(0, lo - pad_before), min(len(segs) - 1, hi + pad_after)
+
+
+def _card_sentences() -> int:
+    return int(_settings().get("card_sentences") or 1)
+
+
+def _html_lines(text: str) -> str:
+    """Texto del editor (una cosa por línea) a HTML para Anki, escapado:
+    lo que escribe el usuario no puede romper la plantilla."""
+    import html
+    return "<br>".join(html.escape(x.strip()) for x in (text or "").splitlines()
+                       if x.strip())
+
+
+def _examples_for(lemma: str, session_id: str, frase: str) -> list[str]:
+    """Otras frases de tus vídeos y libros con la misma palabra («card_examples»
+    como máximo). Las que ya están en la tarjeta no cuentan."""
+    n = _settings().get("card_examples")
+    n = 2 if n is None else int(n)
+    if n <= 0 or not lemma:
+        return []
+    try:
+        found = examples.find(CON, lemma, limit=n + 4, language=_lang())
+    except Exception as e:                              # noqa: BLE001
+        _log.warning("ejemplos para la tarjeta: %s", e)
+        return []
+    return [e["text"] for e in found if e["text"] not in frase][:n]
+
+
 class PreviewReq(BaseModel):
     session_id: str
     segment_index: int
     selection: str = ""
     whole: bool = False   # la frase entera (↑), sin elegir palabra
-    pad_before: int = 0   # extend audio N segments back
+    pad_before: int = 0   # líneas de más antes del contexto (⏪+)
     pad_after: int = 0
     offset: float = 0.0   # desfase subtítulo↔media en segundos (srt desajustado)
 
@@ -1351,9 +1548,21 @@ def _build_preview(s: dict, segment_index: int, selection: str,
     if s.get("source_type") == "text":
         return _text_preview(s, segs, segment_index, selection, pad_before, pad_after,
                              whole=whole)
+    # Netflix: el audio y la imagen los pone asbplayer (de la tecla, o al enviar)
+    if s.get("source_type") == "asbplayer":
+        return _text_preview(s, segs, segment_index, selection, pad_before, pad_after,
+                             netflix=True, whole=whole)
 
-    start = max(0.0, segs[max(0, segment_index - pad_before)]["start"] + offset)
-    end = max(0.0, segs[min(len(segs) - 1, segment_index + pad_after)]["end"] + offset)
+    desde, hasta = _context_range(segs, segment_index, _card_sentences(),
+                                  pad_before, pad_after)
+    frase = " ".join(x["text"] for x in segs[desde:hasta + 1])
+    # el audio cubre todo el contexto; la imagen y el GIF, la línea de la
+    # palabra: si no, con la oración anterior delante la captura mostraba
+    # otra escena
+    start = max(0.0, segs[desde]["start"] + offset)
+    end = max(0.0, segs[hasta]["end"] + offset)
+    vstart = max(0.0, seg["start"] + offset)
+    vend = max(vstart + 0.1, seg["end"] + offset)
     mid = max(0.0, (seg["start"] + seg["end"]) / 2 + offset)
 
     # los streams tienen URL caducable: re-resolver una fresca para ffmpeg
@@ -1373,19 +1582,19 @@ def _build_preview(s: dict, segment_index: int, selection: str,
     # y agotaba el timeout → la tarjeta caía a solo-imagen «en algunos momentos».
     win_path = None
     if s.get("source_type") == "stream":
-        win_dur = min(max(0.1, end - start), MAX_GIF) + 0.5
+        win_dur = min(max(0.1, vend - vstart), MAX_GIF) + 0.5
         wp = config.MEDIA_DIR / f"cm-{base}-win.mp4"
         try:
-            media.download_window(src, start, win_dur, str(wp))
+            media.download_window(src, vstart, win_dur, str(wp))
             win_path = str(wp)
         except Exception as e:
             _log.warning("ventana de stream falló (%s); intento directo", e)
 
     video_src = win_path or src
     # en la ventana los tiempos son relativos (empieza en 0); directo usa originales
-    win_content = min(max(0.1, end - start), MAX_GIF)
-    snap_ts = min(max(0.0, mid - start), win_content - 0.1) if win_path else mid
-    gif_start, gif_end = (0.0, win_content) if win_path else (start, end)
+    win_content = min(max(0.1, vend - vstart), MAX_GIF)
+    snap_ts = min(max(0.0, mid - vstart), win_content - 0.1) if win_path else mid
+    gif_start, gif_end = (0.0, win_content) if win_path else (vstart, vstart + win_content)
 
     audio_ok = image_ok = clip_ok = True
     try:
@@ -1419,13 +1628,13 @@ def _build_preview(s: dict, segment_index: int, selection: str,
                 pass
 
     if whole:
-        selection = seg["text"]
+        selection = frase
     info = _SENTENCE_INFO if whole else _word_info(selection, seg["text"])
     lemma, pos = info["lemma"], info["pos"]
     z = 0.0 if whole else nlp.zipf(selection)
     senses = (_senses(selection, lemma)
               if languages.spanish_sources_active() and not whole else [])
-    frase_es = translate.sentence(seg["text"])
+    frase_es = _sentence_es(frase)
     word_es = info["word_es"]
     return {
         "paraula": selection,
@@ -1433,8 +1642,12 @@ def _build_preview(s: dict, segment_index: int, selection: str,
         "paraula_es": frase_es if whole else _card_word(info),
         "senses": [{"es": es, "pos": p} for es, p in senses[:8]],
         "active": _active_sense(senses[:8], frase_es, word_es),
-        "frase": seg["text"],
+        "frase": frase,
         "frase_es": frase_es,
+        # una frase entera no tiene lema ni entrada en el diccionario
+        "definicio": "" if whole else _definition_text(selection, lemma, pos),
+        "exemples": ("" if whole
+                     else "\n".join(_examples_for(lemma, s["id"], frase))),
         "freq_zipf": z, "freq_rank": "" if whole else nlp.freq_badge(z),
         "audio_file": audio_name if audio_ok else "",
         "image_file": image_name if image_ok else "",
@@ -1445,21 +1658,30 @@ def _build_preview(s: dict, segment_index: int, selection: str,
 
 def _text_preview(s: dict, segs: list, idx: int, selection: str,
                   pad_before: int = 0, pad_after: int = 0,
-                  whole: bool = False) -> dict:
+                  netflix: bool = False, whole: bool = False) -> dict:
     """Tarjeta desde un libro: frase, traducción y voz neural. Sin imagen.
 
-    Los ⏪+ / +⏩ del editor siguen valiendo — amplían la frase con la anterior
-    o la siguiente, que es lo mismo que hacen en vídeo con el audio.
+    Las frases del contexto («card_sentences») y los ⏪+ / +⏩ del editor
+    funcionan igual que en vídeo.
+
+    netflix: sesión de asbplayer. Sin voz sintética: si la línea se capturó
+    con la tecla trae su audio y su imagen; si no, asbplayer los graba al
+    enviar la tarjeta (_asb_after_card).
+
+    whole: la frase entera (↑), sin elegir palabra.
     """
-    desde = max(0, idx - pad_before)
-    hasta = min(len(segs) - 1, idx + pad_after)
+    desde, hasta = _context_range(segs, idx, _card_sentences(), pad_before, pad_after)
     frase = " ".join(x["text"] for x in segs[desde:hasta + 1])
 
-    audio_name = ""
-    try:
-        audio_name = piper_tts.speak(frase)
-    except Exception as e:                              # noqa: BLE001
-        failures.warn_once("text-tts", "sin voz para las tarjetas de texto", e)
+    audio_name = image_name = ""
+    if netflix:
+        audio_name = segs[idx].get("audio_file", "")
+        image_name = segs[idx].get("image_file", "")
+    else:
+        try:
+            audio_name = piper_tts.speak(frase)
+        except Exception as e:                          # noqa: BLE001
+            failures.warn_once("text-tts", "sin voz para las tarjetas de texto", e)
 
     if whole:
         selection = frase
@@ -1468,7 +1690,7 @@ def _text_preview(s: dict, segs: list, idx: int, selection: str,
     z = 0.0 if whole else nlp.zipf(selection)
     senses = (_senses(selection, lemma)
               if languages.spanish_sources_active() and not whole else [])
-    frase_es = translate.sentence(frase)
+    frase_es = _sentence_es(frase)
     word_es = info["word_es"]
     return {
         "paraula": selection,
@@ -1478,12 +1700,16 @@ def _text_preview(s: dict, segs: list, idx: int, selection: str,
         "active": _active_sense(senses[:8], frase_es, word_es),
         "frase": frase,
         "frase_es": frase_es,
+        "definicio": "" if whole else _definition_text(selection, lemma, pos),
+        "exemples": ("" if whole
+                     else "\n".join(_examples_for(lemma, s["id"], frase))),
         "freq_zipf": z, "freq_rank": "" if whole else nlp.freq_badge(z),
         "audio_file": audio_name,
-        "image_file": "",
+        "image_file": image_name,
         "clip_file": "",
         # en un libro el "@ 07:16" no significa nada: va el número de frase
-        "font": f"{s['title']} · {idx + 1}/{len(segs)}",
+        "font": (f"{s['title']} @ {_fmt_ts(segs[idx]['start'])}" if netflix
+                 else f"{s['title']} · {idx + 1}/{len(segs)}"),
     }
 
 
@@ -1540,14 +1766,18 @@ def card_mine(req: MineReq):
         freq_rank=p["freq_rank"], audio_file=p["audio_file"],
         image_file=p["clip_file"] or p["image_file"], font=p["font"],
         language=_lang(),
-        definicio="" if req.whole else _definition(req.selection, p["lema"], p["pos"]))
+        definicio=_html_lines(p["definicio"]),
+        exemples=_html_lines(p["exemples"]))
     if p["lema"]:
         db.mark_learning_if_new(CON, p["lema"], _lang())
-    sent = _flush()
-    return {"card_id": cid, "sent_now": sent > 0,
+    _flush()
+    st = db.card_status(CON, cid)
+    netflix = _asb_after_card(req.session_id, req.segment_index, cid,
+                              bool(p["audio_file"]), p["frase"])
+    return {"card_id": cid, "sent_now": st == "sent", "duplicate": st == "duplicate",
             "pending": len(db.pending_cards(CON)),
             "word_status": db.word_statuses(CON, _lang()).get(p["lema"]),
-            "lema": p["lema"], "paraula": p["paraula"]}
+            "lema": p["lema"], "paraula": p["paraula"], "netflix": netflix}
 
 
 class CardReq(BaseModel):
@@ -1563,6 +1793,11 @@ class CardReq(BaseModel):
     audio_file: str = ""
     image_file: str = ""
     font: str = ""
+    # Del editor, una cosa por línea. definicio=None: la de siempre, sacada
+    # del diccionario (clientes que no la mandan).
+    definicio: str | None = None
+    exemples: str = ""
+    notes: str = ""
 
 
 @app.post("/api/cards")
@@ -1575,14 +1810,25 @@ def create_card(req: CardReq):
                          image_file=req.image_file, font=req.font,
                          language=_lang(),
                          # una frase entera no tiene lema ni entrada en el diccionario
-                         definicio=(_definition(req.paraula, req.lema, req.pos)
-                                    if req.lema else ""))
+                         definicio=((_definition(req.paraula, req.lema, req.pos)
+                                     if req.lema else "")
+                                    if req.definicio is None
+                                    else _html_lines(req.definicio)),
+                         exemples=_html_lines(req.exemples),
+                         notes=_html_lines(req.notes))
     if req.lema:
         db.mark_learning_if_new(CON, req.lema, _lang())
-    sent = _flush()
-    return {"card_id": cid, "sent_now": sent,
+    _flush()
+    # Se mira ESTA tarjeta: el recuento del envío mezcla las de la cola, y una
+    # duplicada (la palabra ya está en Anki) se descarta. Antes se anunciaba
+    # «en cola», como si fuera a llegar al abrir Anki, y no llegaba nunca.
+    st = db.card_status(CON, cid)
+    netflix = _asb_after_card(req.session_id, req.segment_index, cid,
+                              bool(req.audio_file), req.frase)
+    return {"card_id": cid, "sent_now": st == "sent", "duplicate": st == "duplicate",
             "pending": len(db.pending_cards(CON)),
-            "word_status": db.word_statuses(CON, _lang()).get(req.lema.strip().lower())}
+            "word_status": db.word_statuses(CON, _lang()).get(req.lema.strip().lower()),
+            "netflix": netflix}
 
 
 _FLUSH_LOCK = threading.Lock()
@@ -1640,9 +1886,617 @@ def anki_status():
     else:
         reason = "down"
     decks = anki.invoke("deckNames") if up else []
+    # El tipo de nota que hay que elegir en asbplayer. Quien instaló antes del
+    # cambio de nombre lo tiene como «CatalaMiner», y buscaba «LinguaMiner».
+    model = _guarded(anki.model_in_use, default=config.NOTE_TYPE) if up else config.NOTE_TYPE
     return {"up": up, "port": port, "reason": reason, "diag": diag,
-            "decks": decks, "deck": _settings()["deck"],
+            "decks": decks, "deck": _settings()["deck"], "model": model,
             "pending": len(db.pending_cards(CON))}
+
+
+# ---------- puente con asbplayer (Netflix y otras webs) ----------
+# asbplayer apunta aquí en vez de a AnkiConnect. Ver app/ankiproxy.py.
+
+_ASB_SESSION = "asbplayer"      # las tarjetas no vienen de una sesión tuya
+_ANKI_DOWN = ("LinguaMiner no encuentra Anki: ábrelo (con AnkiConnect) y "
+              "vuelve a probar · LinguaMiner can't find Anki: open it "
+              "(with AnkiConnect) and try again")
+
+
+def _guarded(fn, *args, default=""):
+    """Un dato que no sale (traductor, diccionario) no puede tumbar la tarjeta:
+    asbplayer ya grabó el audio y el clip, y se perderían."""
+    try:
+        return fn(*args)
+    except Exception as e:                              # noqa: BLE001
+        _log.warning("puente asbplayer, %s: %s", getattr(fn, "__name__", fn), e)
+        return default
+
+
+def _enrich_note(note: dict) -> dict | None:
+    """Completa una nota LinguaMiner de asbplayer con lo que sabe LinguaMiner.
+
+    Solo rellena lo que llega vacío: lo que escribiste en el diálogo de
+    asbplayer manda. El audio y la imagen no se tocan (van aparte, en
+    note.audio / note.picture). Devuelve lo que hay que apuntar en la base de
+    datos, o None si la nota no es de LinguaMiner."""
+    if note.get("modelName") not in (config.NOTE_TYPE, config.NOTE_TYPE_LEGACY):
+        return None
+    f = note.get("fields")
+    if not isinstance(f, dict):
+        return None
+    plain, esc = ankiproxy.plain, ankiproxy.esc
+
+    def empty(k):
+        return not plain(f.get(k))
+
+    frase_raw = f.get("Frase") or ""
+    frase = plain(frase_raw)
+    typed = plain(f.get("Paraula"))
+    word = typed or ankiproxy.highlighted(frase_raw)
+    if not word and not frase:
+        return None                   # nada que completar: pasa tal cual
+
+    frase_es = plain(f.get("FraseES"))
+    if frase and not frase_es:
+        frase_es = _guarded(_sentence_es, frase)
+        if frase_es:
+            f["FraseES"] = esc(frase_es)
+
+    lemma = pos = freq = ""
+    if word:
+        if not typed:
+            f["Paraula"] = esc(word)
+        info = _guarded(_word_info, word, frase, default=None) or {
+            "lemma": word.lower(), "pos": "", "headword": "", "word_es": ""}
+        lemma, pos = info["lemma"], info["pos"]
+        if empty("ParaulaES"):
+            f["ParaulaES"] = esc(_card_word(info))
+        if empty("Definicio"):
+            f["Definicio"] = _guarded(_definition, word, lemma, pos)
+        if empty("Exemples"):
+            ex = _guarded(_examples_for, lemma, _ASB_SESSION, frase, default=[])
+            f["Exemples"] = _html_lines("\n".join(ex))
+        freq = _guarded(lambda w: nlp.freq_badge(nlp.zipf(w)), word)
+        if empty("Freq"):
+            f["Freq"] = esc(freq)
+    else:
+        # Tarjeta de frase. Paraula es el primer campo y no puede ir vacío
+        # (Anki rechaza la nota); la frase pasa delante y no se repite.
+        f["Paraula"] = esc(frase)
+        f["Frase"] = ""
+
+    tags = [t for t in (note.get("tags") or []) if isinstance(t, str)]
+    if "lingua-miner" not in tags:
+        tags.append("lingua-miner")
+    note["tags"] = tags
+    return {"paraula": plain(f.get("Paraula")), "lema": lemma, "pos": pos,
+            "paraula_es": plain(f.get("ParaulaES")), "frase": frase,
+            "frase_es": frase_es, "freq_rank": plain(f.get("Freq")) or freq,
+            "font": plain(f.get("Font")) or "asbplayer",
+            "definicio": f.get("Definicio") or "",
+            "exemples": f.get("Exemples") or "", "notes": f.get("Notes") or ""}
+
+
+def _record_card(card: dict, note_id: int):
+    """La tarjeta de asbplayer también cuenta en LinguaMiner: la palabra pasa a
+    «aprendiendo» y, cuando madura en Anki, a conocida (sync-statuses)."""
+    try:
+        db.create_card(CON, session_id=_ASB_SESSION, segment_index=-1,
+                       audio_file="", image_file="", language=_lang(),
+                       anki_note_id=note_id, **card)
+        if card["lema"]:
+            db.mark_learning_if_new(CON, card["lema"], _lang())
+    except Exception as e:                              # noqa: BLE001
+        _log.warning("puente asbplayer, guardar la tarjeta: %s", e)
+
+
+def _ankiconnect(payload) -> dict:
+    if not (isinstance(payload, dict) and isinstance(payload.get("action"), str)):
+        return {"result": None, "error": "LinguaMiner: petición AnkiConnect no válida"}
+    action = payload["action"]
+    params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+    note = params.get("note")
+    if action == "addNote" and _asb_is_capture(note):
+        # Ctrl+Shift+Z en Netflix: la línea va a LinguaMiner, no a Anki (ni
+        # hace falta que Anki esté abierto); la palabra se elige allí
+        return _asb_capture(note)
+    pref = _settings().get("anki_port")
+    if anki.find_port(pref)[0] is None:
+        return {"result": None, "error": _ANKI_DOWN}
+    if action == "modelNames":
+        # Para que «LinguaMiner» salga en la lista de tipos de nota de
+        # asbplayer aunque nunca hayas mandado una tarjeta desde la app
+        _guarded(anki.ensure_note_type, _settings()["card_layout"])
+    card = None
+    if action in ("addNote", "guiAddCards") and isinstance(note, dict):
+        card = _enrich_note(note)
+    try:
+        resp = anki.forward(payload, pref)
+    except Exception as e:                              # noqa: BLE001
+        _log.warning("puente asbplayer, %s: %s", action, e)
+        return {"result": None, "error": _ANKI_DOWN}
+    if (action == "addNote" and card and isinstance(resp, dict)
+            and not resp.get("error") and isinstance(resp.get("result"), int)):
+        _record_card(card, resp["result"])
+    return resp
+
+
+@app.options("/ankiconnect")
+def ankiconnect_preflight(request: Request):
+    origin = request.headers.get("origin")
+    if not ankiproxy.origin_allowed(origin):
+        return Response(status_code=403)
+    return Response(status_code=204, headers=ankiproxy.cors_headers(origin))
+
+
+@app.post("/ankiconnect")
+async def ankiconnect(request: Request):
+    """AnkiConnect para asbplayer: mismas peticiones, mismas respuestas, y las
+    notas LinguaMiner llegan a Anki completas. asbplayer manda el JSON como
+    text/plain, así que se lee el cuerpo a mano."""
+    origin = request.headers.get("origin")
+    if not ankiproxy.origin_allowed(origin):
+        return JSONResponse({"result": None,
+                             "error": "LinguaMiner: origen no permitido"},
+                            status_code=403)
+    try:
+        payload = json.loads(await request.body() or b"null")
+    except ValueError:
+        payload = None
+    out = await run_in_threadpool(_ankiconnect, payload)
+    return JSONResponse(out, headers=ankiproxy.cors_headers(origin))
+
+
+# ---------- Netflix desde LinguaMiner (asbplayer por WebSocket) ----------
+# asbplayer se conecta a /ws y queda de grabadora: LinguaMiner trae los
+# subtítulos del episodio, hace saltar el vídeo y le pide el audio y la imagen
+# de la línea minada. Su API no da la posición de reproducción, así que la
+# línea que acabas de oír llega con una tecla: Ctrl+Shift+Z en Netflix
+# exporta sin palabra, el puente la captura (audio e imagen incluidos) y la
+# interfaz salta a ella. Ver docs/plans/2026-11-28-netflix-desde-linguaminer.md.
+
+_ASB_LOCK = threading.Lock()            # crear/actualizar la sesión del episodio
+_ASB_EVENTS: list[dict] = []            # líneas capturadas, para que la UI salte
+_ASB_N = 0
+# Capturas que pidió el overlay sobre Netflix (/api/asbplayer/capture): la
+# ventana de LinguaMiner no debe saltar a ellas, y la petición espera a que
+# llegue la grabación.
+_ASB_QUIET: set[str] = set()
+_ASB_COND = threading.Condition()
+_WORDS = re.compile(r"\w+")
+_SOURCE_RE = re.compile(
+    r"^(?P<name>.*?)\s*\((?P<h>\d+)h(?P<m>\d+)m(?P<s>[\d.]+)s\)\s*$")
+_TRACK_TAIL = re.compile(r"\s+-\s+[a-z]{2,3}(?:-[A-Za-z]{2,4})?\s+-\s+.*$")
+_TRACK_LANG = re.compile(r"\s-\s([a-z]{2,3})(?:-[A-Za-z]{2,4})?\s-\s")
+
+
+def _asb_source(font: str) -> tuple[str, float | None]:
+    """Fuente de asbplayer → (archivo de subtítulos, segundo del vídeo).
+    «Génesis S01E01 … [CC].nfimsc (00h09m05.4s)» → («Génesis … .nfimsc», 545.4)."""
+    m = _SOURCE_RE.match(font or "")
+    if not m:
+        return (font or "").strip(), None
+    return (m["name"].strip(),
+            int(m["h"]) * 3600 + int(m["m"]) * 60 + float(m["s"]))
+
+
+def _asb_title(name: str) -> str:
+    """«Génesis S01E01 Episodio 1 - ca - Catalán [CC].nfimsc» → «Génesis S01E01 Episodio 1»."""
+    base = re.sub(r"\.[A-Za-z0-9]{2,6}$", "", name or "")
+    return _TRACK_TAIL.sub("", base).strip() or base.strip() or "Netflix"
+
+
+def _asb_track_lang(name: str) -> str:
+    m = _TRACK_LANG.search(name or "")
+    return m.group(1) if m else ""
+
+
+def _asb_key(name: str) -> str:
+    return "asbplayer:" + (name or "Netflix")
+
+
+def _asb_find(name: str) -> dict | None:
+    return db.find_session_by_media(CON, _asb_key(name), "asbplayer", _lang())
+
+
+def _asb_words(text: str | None) -> set[str]:
+    return {w.casefold() for w in _WORDS.findall(text or "")}
+
+
+def _asb_media(name: str | None = None, site: str | None = None,
+               title: str | None = None) -> dict | None:
+    """El vídeo de asbplayer con esos subtítulos (o, sin nombre, el de la
+    pestaña activa). Los id cambian si recargas la pestaña: se piden cada vez.
+
+    site="netflix" (el overlay): solo pestañas de Netflix, nunca el tutorial
+    de asbplayer ni otra web. title: el episodio que se ve; gana la pista que
+    más palabras comparte con él."""
+    res = asbws.HUB.call("get-bound-media", timeout=4) or {}
+    media = [m for m in (res.get("media") or []) if m.get("loadedSubtitles")]
+    if name:
+        for m in media:
+            if any(t.get("fileName") == name for t in m["loadedSubtitles"]):
+                return m
+        return None
+    if site == "netflix":
+        media = [m for m in media
+                 if "netflix" in (m.get("title") or "").casefold()
+                 or any(Path(t.get("fileName") or "").suffix.lower().startswith(".nf")
+                        for t in m["loadedSubtitles"])]
+    want = _asb_words(title)
+
+    def rank(m):
+        shared = max((len(want & _asb_words(t.get("fileName")))
+                      for t in m["loadedSubtitles"]), default=0)
+        return (-shared, not m.get("active"), m.get("type") != "streaming")
+
+    media.sort(key=rank)
+    return media[0] if media else None
+
+
+def _asb_cues_to_segs(cues: list) -> list[dict]:
+    from .transcribe import tokens_for_existing
+    segs = []
+    for c in sorted((c for c in cues if isinstance(c, dict)),
+                    key=lambda c: c.get("start") or 0):
+        # los [CC] de Netflix: «[Lola]», «[música inquietant]» no son diálogo
+        text = subs.strip_annotations(ankiproxy.plain(str(c.get("text") or "")))
+        if not text:
+            continue
+        segs.append({"start": (c.get("start") or 0) / 1000,
+                     "end": (c.get("end") or 0) / 1000, "text": text})
+    segs = tokens_for_existing(segs)
+    for i, seg in enumerate(segs):
+        seg["para"] = i                  # una línea, un párrafo: son subtítulos
+    return segs
+
+
+def _asb_locate(segs: list, ts: float | None, frase: str) -> int | None:
+    """La línea capturada en la sesión: la que suena en ese segundo (si hay
+    varias, la que coincide con el texto); sin segundo, por el texto."""
+    if ts is not None:
+        near = [i for i, x in enumerate(segs)
+                if x["start"] - 0.5 <= ts <= x["end"] + 0.5]
+        for i in near:
+            if segs[i]["text"] and (segs[i]["text"] in frase or frase in segs[i]["text"]):
+                return i
+        if near:
+            return min(near, key=lambda i: abs(segs[i]["start"] - ts))
+    for i, x in enumerate(segs):
+        if x["text"] == frase:
+            return i
+    return None
+
+
+def _asb_save_media(item, default_ext: str) -> str:
+    """Audio o imagen que manda asbplayer (base64) a MEDIA_DIR. Nombre asb-*:
+    la limpieza de _gc_media solo toca los cm-* de las previews."""
+    import base64
+    if isinstance(item, list):
+        item = item[0] if item else None
+    if not isinstance(item, dict) or not item.get("data"):
+        return ""
+    ext = Path(str(item.get("filename") or "")).suffix.lstrip(".").lower()
+    if not re.fullmatch(r"[a-z0-9]{2,5}", ext):
+        ext = default_ext
+    name = f"asb-{uuid.uuid4().hex[:12]}.{ext}"
+    try:
+        (config.MEDIA_DIR / name).write_bytes(base64.b64decode(item["data"]))
+    except (ValueError, OSError) as e:
+        _log.warning("asbplayer: no pude guardar %s: %s", name, e)
+        return ""
+    return name
+
+
+def _asb_merge_media(old: list, new: list):
+    """Al recargar los subtítulos, las líneas ya capturadas conservan su
+    audio e imagen."""
+    for x in old:
+        if x.get("audio_file") or x.get("image_file"):
+            i = _asb_locate(new, (x["start"] + x["end"]) / 2, x["text"])
+            if i is not None:
+                for k in ("audio_file", "image_file"):
+                    if x.get(k):
+                        new[i][k] = x[k]
+
+
+def _asb_open(name: str | None = None, site: str | None = None,
+              title: str | None = None) -> str:
+    """Trae el episodio de asbplayer como sesión de LinguaMiner (o la
+    actualiza) y devuelve su id."""
+    m = _asb_media(name, site, title)
+    if m is None:
+        raise asbws.AsbError("no-media")
+    track = next((t for t in m["loadedSubtitles"]
+                  if not name or t.get("fileName") == name), m["loadedSubtitles"][0])
+    fname = track.get("fileName") or m.get("title") or "Netflix"
+    res = asbws.HUB.call("get-subtitles", {"mediaId": m["id"],
+                                           "trackNumbers": [track.get("trackNumber", 0)]},
+                         timeout=15) or {}
+    segs = _asb_cues_to_segs(res.get("subtitles") or [])
+    if not segs:
+        raise asbws.AsbError("no-subtitles")
+    with _ASB_LOCK:
+        s = _asb_find(fname)
+        if s:
+            _asb_merge_media(json.loads(s["transcript_json"]), segs)
+            db.update_transcript(CON, s["id"], json.dumps(segs), "-", "asbplayer",
+                                 nlp.TOK_VERSION)
+            return s["id"]
+        return db.create_session(
+            CON, title=_asb_title(fname), source_type="asbplayer",
+            media_path=_asb_key(fname), srt_source="asbplayer", model_size="-",
+            duration_secs=segs[-1]["end"], transcript_json=json.dumps(segs),
+            language=_lang())
+
+
+def _asb_is_capture(note) -> bool:
+    """Una nota LinguaMiner de asbplayer sin palabra elegida: es la tecla de
+    «esta línea», no una tarjeta."""
+    if not (isinstance(note, dict)
+            and note.get("modelName") in (config.NOTE_TYPE, config.NOTE_TYPE_LEGACY)
+            and isinstance(note.get("fields"), dict)):
+        return False
+    f = note["fields"]
+    return bool(ankiproxy.plain(f.get("Frase"))
+                and not ankiproxy.plain(f.get("Paraula"))
+                and not ankiproxy.highlighted(f.get("Frase")))
+
+
+def _asb_capture(note: dict) -> dict:
+    """La línea que suena en Netflix, con su audio y su imagen, a la sesión
+    del episodio; la interfaz salta a ella para elegir la palabra."""
+    global _ASB_N
+    f = note["fields"]
+    frase = ankiproxy.plain(f.get("Frase"))
+    frase = subs.strip_annotations(frase) or frase      # como en _asb_cues_to_segs
+    name, ts = _asb_source(ankiproxy.plain(f.get("Font")))
+    audio = _asb_save_media(note.get("audio"), "mp3")
+    image = _asb_save_media(note.get("picture"), "jpeg")
+    if _asb_find(name) is None and asbws.HUB.connected:
+        try:
+            _asb_open(name)              # el episodio entero, si asbplayer está conectado
+        except Exception as e:                          # noqa: BLE001
+            _log.info("asbplayer: sin el episodio entero (%s); solo la línea", e)
+    from .transcribe import tokens_for_existing
+    with _ASB_LOCK:
+        s = _asb_find(name)
+        if s is None:
+            sid = db.create_session(
+                CON, title=_asb_title(name), source_type="asbplayer",
+                media_path=_asb_key(name), srt_source="asbplayer-lines",
+                model_size="-", duration_secs=0.0, transcript_json="[]",
+                language=_lang())
+            s = db.get_session(CON, sid)
+        segs = json.loads(s["transcript_json"])
+        idx = _asb_locate(segs, ts, frase)
+        if idx is None:
+            start = ts if ts is not None else (segs[-1]["end"] + 1 if segs else 0.0)
+            seg = tokens_for_existing([{"start": start, "end": start + 2.0,
+                                        "text": frase}])[0]
+            segs.append(seg)
+            segs.sort(key=lambda x: x["start"])
+            for i, x in enumerate(segs):
+                x["para"] = i
+            idx = segs.index(seg)
+        if audio:
+            segs[idx]["audio_file"] = audio
+        if image:
+            segs[idx]["image_file"] = image
+        db.update_transcript(CON, s["id"], json.dumps(segs), "-", s["srt_source"],
+                             nlp.TOK_VERSION)
+        thumb = config.MEDIA_DIR / f"thumb-{s['id']}.jpg"
+        if image.endswith((".jpeg", ".jpg")) and not thumb.exists():
+            try:
+                shutil.copyfile(config.MEDIA_DIR / image, thumb)
+            except OSError:
+                pass
+        _ASB_N += 1
+        lang = _asb_track_lang(name)
+        _ASB_EVENTS.append({"n": _ASB_N, "session_id": s["id"], "segment_index": idx,
+                            "title": s["title"],
+                            "track_lang": lang if lang and lang != _lang() else "",
+                            "quiet": s["id"] in _ASB_QUIET})
+        del _ASB_EVENTS[:-50]
+    with _ASB_COND:
+        _ASB_COND.notify_all()           # /api/asbplayer/capture espera esto
+    # asbplayer enseña esto como nombre de la tarjeta exportada
+    return {"result": "→ LinguaMiner", "error": None}
+
+
+def _asb_capture_timeout(seg: dict) -> float:
+    """Lo que puede tardar asbplayer en grabar una línea: la línea entera
+    (la reproduce para grabarla) más margen para la imagen y el envío."""
+    return min(30.0, max(0.0, seg["end"] - seg["start"]) + 12.0)
+
+
+def _asb_wait_capture(sid: str, n0: int, timeout: float) -> dict | None:
+    """El primer evento de captura de esa sesión posterior a n0, o None."""
+    import time
+    deadline = time.monotonic() + timeout
+    with _ASB_COND:
+        while True:
+            ev = next((e for e in _ASB_EVENTS
+                       if e["n"] > n0 and e["session_id"] == sid), None)
+            left = deadline - time.monotonic()
+            if ev is not None or left <= 0:
+                return ev
+            _ASB_COND.wait(left)
+
+
+def _asb_record(s: dict, idx: int, note_id: int, frase: str):
+    """La línea en Netflix → asbplayer graba audio e imagen y los añade a la
+    nota que ya creó LinguaMiner (postMineAction 2 = actualizar esa nota)."""
+    import time
+    segs = json.loads(s["transcript_json"])
+    m = _asb_media(s["media_path"].split(":", 1)[1] if ":" in s["media_path"] else None)
+    target = {"mediaId": m["id"]} if m else {}
+    asbws.HUB.call("seek-timestamp", {"timestamp": segs[idx]["start"] + 0.05, **target})
+    time.sleep(0.6)                       # que el vídeo llegue antes de minar «la actual»
+    r = asbws.HUB.call("mine-subtitle", {"postMineAction": 2, "noteId": note_id,
+                                         "fields": {"Frase": ankiproxy.esc(frase)},
+                                         **target}, timeout=8) or {}
+    if not r.get("published"):
+        raise asbws.AsbError("not-published")
+
+
+def _asb_after_card(session_id: str, idx: int, cid: str, has_audio: bool,
+                    frase: str) -> str:
+    """Tras crear la tarjeta de una sesión de Netflix: «captured» (ya lleva el
+    audio de la tecla), «requested» (asbplayer la está grabando), «pending»
+    (Anki cerrado: no hay nota a la que añadirlo) u «offline»."""
+    s = db.get_session(CON, session_id)
+    if not s or s.get("source_type") != "asbplayer":
+        return ""
+    if has_audio:
+        return "captured"
+    note_id = db.card_note_id(CON, cid)
+    if not note_id:
+        return "pending"
+    if not asbws.HUB.connected:
+        return "offline"
+    try:
+        _asb_record(s, idx, note_id, frase)
+        return "requested"
+    except Exception as e:                              # noqa: BLE001
+        _log.warning("asbplayer: grabar la línea %s: %s", idx, e)
+        return "offline"
+
+
+@app.websocket("/ws")
+async def asbplayer_ws(ws: WebSocket):
+    """Aquí se conecta asbplayer («Enable WebSocket client»). Solo desde este
+    equipo y desde una extensión: una web cualquiera no puede hacerse pasar
+    por asbplayer."""
+    host = ws.client.host if ws.client else ""
+    if (not ankiproxy.origin_allowed(ws.headers.get("origin"))
+            or not (config.TRUST_ALL_CLIENTS or host in ("127.0.0.1", "::1", "testclient"))
+            or not _host_allowed(ws)):
+        await ws.close(code=1008)
+        return
+    await asbws.HUB.serve(ws)
+
+
+@app.get("/api/asbplayer/status")
+def asb_status():
+    if not asbws.HUB.connected:
+        return {"connected": False, "media": []}
+    try:
+        res = asbws.HUB.call("get-bound-media", timeout=3) or {}
+    except asbws.AsbError:
+        res = {}
+    media = [{"id": m.get("id"), "title": m.get("title") or "",
+              "active": bool(m.get("active")),
+              "subtitles": [t.get("fileName") or "" for t in m.get("loadedSubtitles") or []]}
+             for m in res.get("media") or []]
+    return {"connected": True, "media": media}
+
+
+class AsbOpenReq(BaseModel):
+    name: str | None = None
+    site: str | None = None              # "netflix": el overlay, solo esa web
+    title: str | None = None             # el episodio que se ve, de pista
+
+
+@app.post("/api/asbplayer/open")
+def asb_open(req: AsbOpenReq):
+    if not asbws.HUB.connected:
+        return _err("err.asb_offline", "asbplayer no está conectado", 409)
+    try:
+        return {"session_id": _asb_open(req.name, req.site, req.title)}
+    except asbws.AsbError as e:
+        if str(e) in ("no-media", "no-subtitles"):
+            return _err("err.asb_no_media", "asbplayer no tiene un vídeo con subtítulos", 404)
+        return _err("err.asb_offline", f"asbplayer: {e}", 502)
+
+
+class AsbSeekReq(BaseModel):
+    session_id: str
+    segment_index: int
+
+
+@app.post("/api/asbplayer/seek")
+def asb_seek(req: AsbSeekReq):
+    s = db.get_session(CON, req.session_id)
+    if not s or s.get("source_type") != "asbplayer":
+        return JSONResponse({"error": "not found"}, status_code=404)
+    segs = json.loads(s["transcript_json"])
+    if not 0 <= req.segment_index < len(segs):
+        return _err("err.bad_segment", "línea fuera de rango", 400, (len(segs) - 1,))
+    if not asbws.HUB.connected:
+        return _err("err.asb_offline", "asbplayer no está conectado", 409)
+    try:
+        m = _asb_media(s["media_path"].split(":", 1)[1])
+        asbws.HUB.call("seek-timestamp", {"timestamp": segs[req.segment_index]["start"],
+                                          **({"mediaId": m["id"]} if m else {})})
+    except asbws.AsbError as e:
+        return _err("err.asb_offline", f"asbplayer: {e}", 502)
+    return {"ok": True}
+
+
+class AsbCaptureReq(BaseModel):
+    session_id: str
+    segment_index: int
+
+
+@app.post("/api/asbplayer/capture")
+def asb_capture_line(req: AsbCaptureReq):
+    """El overlay sobre Netflix va a crear una tarjeta de esta línea: que
+    asbplayer la grabe ANTES (exportar sin palabra, postMineAction 3). La
+    exportación vuelve por /ankiconnect, _asb_capture guarda el audio y la
+    imagen en el segmento, y aquí se devuelven. Así la tarjeta sale como en
+    cualquier otro reproductor, y el editor los enseña antes de enviar."""
+    import time
+    s = db.get_session(CON, req.session_id)
+    if not s or s.get("source_type") != "asbplayer":
+        return JSONResponse({"error": "not found"}, status_code=404)
+    segs = json.loads(s["transcript_json"])
+    if not 0 <= req.segment_index < len(segs):
+        return _err("err.bad_segment", "línea fuera de rango", 400, (len(segs) - 1,))
+    if not asbws.HUB.connected:
+        return _err("err.asb_offline", "asbplayer no está conectado", 409)
+    seg, sid = segs[req.segment_index], s["id"]
+    with _ASB_COND:
+        n0 = _ASB_N
+        _ASB_QUIET.add(sid)
+    try:
+        name = s["media_path"].split(":", 1)[1] if ":" in s["media_path"] else None
+        m = _asb_media(name)
+        target = {"mediaId": m["id"]} if m else {}
+        asbws.HUB.call("seek-timestamp", {"timestamp": seg["start"] + 0.05, **target})
+        time.sleep(0.6)                   # que el vídeo llegue antes de minar «la actual»
+        r = asbws.HUB.call("mine-subtitle", {"postMineAction": 3,
+                                             "fields": {"Frase": ankiproxy.esc(seg["text"])},
+                                             **target}, timeout=8) or {}
+        if not r.get("published"):
+            return _err("err.asb_offline", "asbplayer no grabó la línea", 502)
+        ev = _asb_wait_capture(sid, n0, _asb_capture_timeout(seg))
+    except asbws.AsbError as e:
+        return _err("err.asb_offline", f"asbplayer: {e}", 502)
+    finally:
+        with _ASB_COND:
+            _ASB_QUIET.discard(sid)
+    if ev is None:
+        return _err("err.asb_capture_timeout",
+                    "asbplayer no devolvió la grabación a tiempo", 504)
+    got = json.loads(db.get_session(CON, sid)["transcript_json"])[ev["segment_index"]]
+    return {"segment_index": ev["segment_index"],
+            "audio_file": got.get("audio_file", ""),
+            "image_file": got.get("image_file", "")}
+
+
+@app.get("/api/asbplayer/events")
+def asb_events(after: int = -1):
+    """Líneas capturadas con la tecla. after=-1: solo el contador actual (la
+    interfaz empieza a escuchar desde ahí)."""
+    n = _ASB_N
+    if after < 0:
+        return {"last": n, "events": [], "connected": asbws.HUB.connected}
+    if after > n:                         # el servidor se reinició
+        after = 0
+    return {"last": n, "events": [e for e in list(_ASB_EVENTS) if e["n"] > after],
+            "connected": asbws.HUB.connected}
 
 
 # ---------- vocabulario (Language Reactor) ----------
@@ -1846,7 +2700,7 @@ def get_examples(lemma: str, session_id: str = "", index: int = -1):
     """Frases del propio contenido del usuario donde aparece el lema."""
     return {"examples": examples.find(CON, lemma, limit=4,
                                       exclude_sid=session_id,
-                                      exclude_idx=index)}
+                                      exclude_idx=index, language=_lang())}
 
 
 @app.get("/api/tts")
@@ -1934,7 +2788,8 @@ _SETTING_TYPES = {
     "deck": str, "anki_port": (int, type(None)), "language": str,
     "sub_scale": (int, float), "dual_default": bool, "autopause_default": bool,
     "speed_default": (int, float), "ipa_enabled": bool, "online_enabled": bool,
-    "audio_trim": bool, "ui_lang": str, "keymap": dict,
+    "audio_trim": bool, "ui_lang": str, "keymap": dict, "card_sentences": int,
+    "card_examples": int,
     "base_language": str, "rec_min_zipf": (int, float),
     "reader_mark_known": bool, "card_layout": str, "deck_by_lang": dict,
     "sentence_key": str,
@@ -1944,7 +2799,8 @@ _FIXED_KEYS = {"Space", "Enter", "Escape", "Tab", "ArrowLeft", "ArrowRight",
                "ArrowUp", "ArrowDown", "BracketLeft", "BracketRight", "KeyK",
                "Digit1", "Digit2", "Digit3", "Digit4", "Digit5"}
 _SETTING_RANGES = {"sub_scale": (0.3, 3.0), "speed_default": (0.25, 3.0),
-                   "anki_port": (1, 65535), "rec_min_zipf": (0, 7)}
+                   "anki_port": (1, 65535), "rec_min_zipf": (0, 7),
+                   "card_sentences": (1, 3), "card_examples": (0, 3)}
 
 
 @app.post("/api/settings")

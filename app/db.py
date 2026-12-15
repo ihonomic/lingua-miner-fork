@@ -4,11 +4,14 @@ import time
 import uuid
 from pathlib import Path
 
+from . import sqlshare
+
 # La conexión se comparte entre el threadpool de uvicorn, los hilos de jobs y
-# el segundo servidor del modo compartir. sqlite3 es thread-safe a nivel C,
-# pero el autocommit diferido no: un commit() de un hilo confirmaría la
-# transacción a medias de otro. Este lock serializa cada escritura completa
-# (execute+commit). RLock: los helpers pueden anidarse.
+# el segundo servidor del modo compartir. Una conexión no aguanta dos
+# consultas a la vez (InterfaceError), y el autocommit diferido tampoco: un
+# commit() de un hilo confirmaría la transacción a medias de otro. Este lock
+# serializa cada consulta (lo hace sqlshare) y cada escritura completa
+# (execute+commit, con `with LOCK`). RLock: los helpers pueden anidarse.
 LOCK = threading.RLock()
 
 SCHEMA = """
@@ -49,9 +52,11 @@ def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S")
 
 
-def connect(path: Path) -> sqlite3.Connection:
-    con = sqlite3.connect(str(path), check_same_thread=False)
-    con.row_factory = sqlite3.Row
+def connect(path: Path) -> "sqlshare.Locked":
+    """La conexión de la app, compartida por todos los hilos del servidor
+    (ver sqlshare: sin candado, dos lecturas a la vez se pisaban)."""
+    con = sqlshare.connect(path, lock=LOCK)
+    con._con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=NORMAL")   # seguro con WAL, menos fsync
     con.execute("PRAGMA temp_store=MEMORY")
@@ -77,9 +82,10 @@ def connect(path: Path) -> sqlite3.Connection:
     if "language" not in card_cols:
         con.execute("ALTER TABLE cards ADD COLUMN language TEXT NOT NULL "
                     "DEFAULT 'ca'")
-    if "definicio" not in card_cols:
-        con.execute("ALTER TABLE cards ADD COLUMN definicio TEXT NOT NULL "
-                    "DEFAULT ''")
+    for col in ("definicio", "exemples", "notes"):
+        if col not in card_cols:
+            con.execute(f"ALTER TABLE cards ADD COLUMN {col} TEXT NOT NULL "
+                        "DEFAULT ''")
     ws_cols = {r["name"] for r in con.execute("PRAGMA table_info(word_status)")}
     if "language" not in ws_cols:
         con.executescript("""
@@ -129,6 +135,15 @@ def update_transcript(con, sid, transcript_json, model_size, srt_source,
         con.commit()
 
 
+def find_session_by_media(con, media_path: str, source_type: str, lang: str):
+    """La sesión de ese vídeo (p. ej. el episodio de Netflix de asbplayer, por
+    su archivo de subtítulos) en ese idioma, o None."""
+    r = con.execute("SELECT * FROM sessions WHERE media_path=? AND source_type=? "
+                    "AND language=? ORDER BY created_at DESC LIMIT 1",
+                    (media_path, source_type, lang)).fetchone()
+    return dict(r) if r else None
+
+
 def get_session(con, sid):
     r = con.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
     return dict(r) if r else None
@@ -173,18 +188,24 @@ def list_sessions(con, lang: str | None = None):
 
 def create_card(con, *, session_id, segment_index, paraula, lema, pos,
                 paraula_es, frase, frase_es, freq_rank, audio_file,
-                image_file, font, language="ca", definicio="") -> str:
+                image_file, font, language="ca", definicio="", exemples="",
+                notes="", anki_note_id=None) -> str:
+    """Tarjeta en la cola de envío. Con anki_note_id ya está en Anki (la
+    mandó asbplayer): se guarda directamente como enviada. Primero pendiente
+    y luego enviada dejaba un hueco en el que el envío de la cola la podía
+    mandar otra vez."""
     cid = uuid.uuid4().hex[:12]
+    status = "pending" if anki_note_id is None else "sent"
     with LOCK:
         con.execute(
             "INSERT INTO cards (id, session_id, segment_index, paraula, lema,"
             " pos, paraula_es, frase, frase_es, freq_rank, audio_file,"
             " image_file, font, anki_note_id, status, created_at, language,"
-            " definicio) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,'pending',?,?,?)",
+            " definicio, exemples, notes) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (cid, session_id, segment_index, paraula, lema, pos, paraula_es,
-             frase, frase_es, freq_rank, audio_file, image_file, font, _now(),
-             language, definicio))
+             frase, frase_es, freq_rank, audio_file, image_file, font,
+             anki_note_id, status, _now(), language, definicio, exemples, notes))
         con.commit()
     return cid
 
@@ -194,6 +215,16 @@ def mark_card_sent(con, cid, anki_note_id):
         con.execute("UPDATE cards SET status='sent', anki_note_id=? WHERE id=?",
                     (anki_note_id, cid))
         con.commit()
+
+
+def card_note_id(con, cid) -> int | None:
+    r = con.execute("SELECT anki_note_id FROM cards WHERE id=?", (cid,)).fetchone()
+    return r["anki_note_id"] if r else None
+
+
+def card_status(con, cid) -> str:
+    r = con.execute("SELECT status FROM cards WHERE id=?", (cid,)).fetchone()
+    return r["status"] if r else ""
 
 
 def mark_card_duplicate(con, cid):

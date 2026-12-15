@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -15,6 +16,17 @@ ANKI_HOST = os.environ.get("LINGUAMINER_ANKI_HOST", "127.0.0.1")
 # Con esto el control de acceso pasa a ser el puerto publicado
 # (-p 127.0.0.1:8977:8977). Solo lo activa la imagen de Docker.
 TRUST_ALL_CLIENTS = os.environ.get("LINGUAMINER_TRUST_ALL_CLIENTS", "") == "1"
+
+
+def embed_origins() -> list[str]:
+    """Orígenes extra que pueden meter LinguaMiner en un iframe, además de la
+    extensión y Netflix. Solo para pruebas (el arnés del overlay de Netflix);
+    por defecto, ninguno."""
+    raw = os.environ.get("LINGUAMINER_EMBED_ORIGINS", "")
+    return [o for o in re.split(r"[,\s]+", raw) if o]
+
+
+EMBED_ORIGINS = embed_origins()
 
 
 def default_app_dir(platform: str | None = None) -> Path:
@@ -47,6 +59,12 @@ MEDIA_DIR = APP_DIR / "media"
 SETTINGS_PATH = APP_DIR / "settings.json"    # única fuente: main y languages la comparten
 DL_DIR = APP_DIR / "downloads"
 MODELS_DIR = APP_DIR / "models"
+# Los modelos de spaCy, fuera del venv: `uv sync` y recrear el venv se los
+# llevaban (app/spacy_models.py). Se bajan de donde los baja `spacy download`.
+SPACY_DIR = MODELS_DIR / "spacy"
+SPACY_COMPAT_URL = ("https://raw.githubusercontent.com/explosion/spacy-models/"
+                    "master/compatibility.json")
+SPACY_DOWNLOAD_URL = "https://github.com/explosion/spacy-models/releases/download"
 DB_PATH = APP_DIR / "app.db"
 
 for d in (APP_DIR, MEDIA_DIR, DL_DIR, MODELS_DIR):
@@ -80,4 +98,5 @@ FORMS_URL = ("https://raw.githubusercontent.com/Softcatala/catalan-dict-tools/"
 NOTE_TYPE = "LinguaMiner"
 NOTE_TYPE_LEGACY = "CatalaMiner"      # instalaciones previas: no partir la colección
 NOTE_FIELDS = ["Paraula", "ParaulaES", "Frase", "FraseES",
-               "Audio", "Imatge", "Font", "Freq", "Definicio"]
+               "Audio", "Imatge", "Font", "Freq", "Definicio",
+               "Exemples", "Notes"]
