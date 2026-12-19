@@ -77,3 +77,12 @@ def isolated_spacy_models(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "SPACY_DIR", tmp_path / "spacy")
     monkeypatch.setattr(config, "SPACY_COMPAT_URL", "http://127.0.0.1:9/compatibility.json")
     monkeypatch.setattr(config, "SPACY_DOWNLOAD_URL", "http://127.0.0.1:9/download")
+
+
+@pytest.fixture(autouse=True)
+def no_claude(monkeypatch):
+    """Los tests nunca llaman al CLI de Claude de verdad: sin respuesta, las
+    frases van a OPUS-MT (mockeado en cada test) como antes."""
+    from app import translate
+    monkeypatch.setattr(translate, "claude_sentence", lambda text: "")
+    monkeypatch.setattr(translate, "claude_ready", lambda: False)

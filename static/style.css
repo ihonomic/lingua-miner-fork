@@ -390,19 +390,19 @@ video { width: 100%; max-height: 56vh; background: #000; display: block; }
 
 /* ---------- toast ---------- */
 #toast {
-  position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%);
+  position: fixed; top: 18px; right: 18px; max-width: min(420px, 80vw);
   background: var(--panel2); border: 1px solid var(--line);
   font-family: var(--display); font-weight: 600; font-size: 14px;
-  padding: 11px 20px; border-radius: 999px; z-index: 70;
+  padding: 11px 18px; border-radius: 14px; z-index: 70;
   box-shadow: 0 10px 34px #00000080;
   animation: toast-in .18s ease;
 }
 @keyframes toast-in {
-  from { opacity: 0; transform: translate(-50%, 8px); }
-  to { opacity: 1; transform: translate(-50%, 0); }
+  from { opacity: 0; transform: translateX(16px); }
+  to { opacity: 1; transform: translateX(0); }
 }
-#toast.ok { border-color: #1d5238; }
-#toast.err { border-color: #63292e; }
+#toast.ok { border-color: #1d5238; border-left: 4px solid var(--green); }
+#toast.err { border-color: #63292e; border-left: 4px solid #d9534f; }
 
 /* ---------- dialogo (puerto Anki) ---------- */
 dialog {
@@ -1018,7 +1018,6 @@ body.embed #side-panel {
 }
 /* con la lista abierta, el subtítulo se corre para no quedar debajo */
 body.embed #stage:has(#side-panel:not([hidden])) #overlay-sub { right: 372px; }
-body.embed #toast { top: 18px; bottom: auto; }
 /* asbplayer graba la línea con su propio margen */
 body.embed #pad-before, body.embed #pad-after { display: none; }
 /* asbplayer graba la pestaña tal como se ve: mientras graba una línea, nada

@@ -110,7 +110,13 @@ text-align: center; color: #222; background: #fdfdfd; }
 .front { font-size: 34px; font-weight: 700; }
 .frase { margin-top: 12px; } .es { color: #666; font-size: 18px; }
 .font { color: #999; font-size: 13px; margin-top: 10px; }
-.def { color: #888; font-size: 15px; font-style: italic; margin-top: 8px; }
+.def { display: inline-block; max-width: 90%; text-align: left; color: #444;
+  font-style: italic;
+  font-size: 17px; line-height: 1.45; margin-top: 14px; padding: 10px 14px;
+  border: 1px solid #ddd; border-radius: 10px; }
+.def b { color: #222; }
+.nightMode .def { color: #ccc; border-color: #555; }
+.nightMode .def b { color: #eee; }
 .ex { color: #555; font-size: 16px; margin-top: 10px; }
 .notes { font-size: 16px; margin-top: 10px; padding-top: 8px;
   border-top: 1px dashed #bbb; }
@@ -128,10 +134,13 @@ NOTES = """{{#Notes}}<div class="notes">{{Notes}}</div>{{/Notes}}"""
 # Campos que un tipo de nota de una versión anterior puede no tener todavía
 OPTIONAL = {"Definicio": DEF, "Exemples": EX, "Notes": NOTES}
 EXTRA = DEF + "\n" + EX + "\n" + NOTES + "\n"
+# Cada cosa una vez: la traducción (de la palabra o de la frase entera), la
+# de la frase y la explicación en su recuadro. Los vacíos no dejan hueco.
+ES = """{{#ParaulaES}}<div class="es">{{ParaulaES}}</div>{{/ParaulaES}}
+{{#FraseES}}<div class="es">{{FraseES}}</div>{{/FraseES}}
+"""
 BACK = """{{FrontSide}}<hr id=answer>
-<div class="es">{{ParaulaES}}</div>
-<div class="es">{{FraseES}}</div>
-""" + EXTRA + """<div class="font">{{Font}} · {{Freq}}</div>"""
+""" + ES + EXTRA + """<div class="font">{{Font}} · {{Freq}}</div>"""
 
 # Para entrenar el oído: delante solo la escena y el audio, sin texto; la
 # palabra, la frase y las traducciones van detrás.
@@ -139,9 +148,7 @@ LISTEN_FRONT = """{{Imatge}}<br>{{Audio}}"""
 LISTEN_BACK = """{{FrontSide}}<hr id=answer>
 <div class="front">{{Paraula}}</div>
 <div class="frase">{{Frase}}</div>
-<div class="es">{{ParaulaES}}</div>
-<div class="es">{{FraseES}}</div>
-""" + EXTRA + """<div class="font">{{Font}} · {{Freq}}</div>"""
+""" + ES + EXTRA + """<div class="font">{{Font}} · {{Freq}}</div>"""
 
 CARD_LAYOUTS = ("reading", "listening")
 
@@ -278,6 +285,10 @@ def build_note(card: dict, deck: str, model: str | None = None) -> dict:
     # Una tarjeta de frase entera (o una selección que es toda la frase) la
     # enseñaría dos veces, y su traducción también: va solo arriba.
     whole = (card["paraula"] or "").strip() == (card["frase"] or "").strip()
+    # Con la explicación de Claude (su palabra en negrita, ver
+    # main._definition_html) la traducción suelta de OPUS-MT sobra: decía lo
+    # mismo peor («der Takt (pl. Takte) — one bar»)
+    explained = not whole and "<b>" in (card.get("definicio") or "")
     return {
         "deckName": deck,
         "modelName": model or config.NOTE_TYPE,
@@ -287,7 +298,7 @@ def build_note(card: dict, deck: str, model: str | None = None) -> dict:
             # para en el primer error, la cola entera quedaba atascada en
             # «enviando N». El lema siempre está.
             "Paraula": card["paraula"] or card.get("lema") or "",
-            "ParaulaES": card["paraula_es"] or "",
+            "ParaulaES": "" if explained else card["paraula_es"] or "",
             "Frase": "" if whole else card["frase"] or "",
             "FraseES": "" if whole else card["frase_es"] or "",
             "Audio": f"[sound:{card['audio_file']}]" if card.get("audio_file") else "",

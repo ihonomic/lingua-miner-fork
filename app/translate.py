@@ -1,4 +1,5 @@
 """Softcatalà cat->spa neural translation via CTranslate2 + SentencePiece."""
+import os
 import re
 from pathlib import Path
 
@@ -176,3 +177,170 @@ def sentence(text: str) -> str:
     if not out2 or w in out2:
         return out
     return out2[:1].upper() + out2[1:]
+
+
+# ---------- Claude (traducción de frases) ----------
+# OPUS-MT traduce palabra por palabra y no conoce las expresiones («sich in
+# Schale werfen» → «throw yourself in shell»). Con el ajuste «translator» =
+# "claude", las frases las traduce Claude Code (el CLI `claude`, sin
+# herramientas ni CLAUDE.md); si no está o falla, OPUS-MT como siempre. Las
+# palabras sueltas y los sustantivos siguen en OPUS-MT: son muchas y rápidas.
+
+_CLAUDE_CACHE: dict = {}          # (texto, origen, destino) -> traducción
+# «geschunden (sich schinden): to work yourself to exhaustion»
+WORD_LINE = re.compile(r"^(?P<word>[^()]+?) \((?P<form>[^()]+)\):\s*(?P<meaning>.+)$")
+_CLAUDE_TIMEOUT = 45
+_CLAUDE_FAILED_AT = 0.0           # tras un fallo, 5 min sin intentarlo
+
+
+def claude_ready() -> bool:
+    """Hay CLI de Claude y no acaba de fallar (sin sesión, sin red…): si no,
+    no tiene sentido esperarle frase a frase."""
+    import time
+    return claude_path() is not None and time.time() - _CLAUDE_FAILED_AT > 300
+
+
+def claude_path() -> str | None:
+    import shutil
+    home = Path.home()
+    for p in (home / ".local/bin/claude", home / ".claude/local/claude",
+              Path("/opt/homebrew/bin/claude"), Path("/usr/local/bin/claude")):
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    return shutil.which("claude")
+
+
+def claude_prompt(learn: str, base: str) -> str:
+    return (
+        f"You translate one sentence from {learn} into {base} for a flashcard.\n"
+        "- Translate the meaning naturally, the way a native speaker would say it, "
+        "not word for word. Render idioms and slang with the matching expression.\n"
+        "- If the sentence is incomplete (a fragment of a subtitle), keep the "
+        "translation just as incomplete.\n"
+        "- Reply with the translation only: no explanation, no quotes, no alternatives.")
+
+
+def clean_claude_reply(reply: str) -> str:
+    """Una línea, sin bloques de código, negritas ni comillas alrededor."""
+    lines = [l.strip() for l in reply.splitlines()]
+    text = " ".join(l for l in lines if l and not l.startswith("```"))
+    return text.replace("**", "").strip(' "„“”«»')
+
+
+def claude_sentence(text: str) -> str:
+    """Traducción de Claude al idioma base activo; '' si no se puede."""
+    from . import languages
+    text = text.strip()
+    if not text:
+        return ""
+    learn = languages.profile().get("name", languages.active_code())
+    base = languages.BASE_NAMES.get(languages.base_code(), languages.base_code())
+    return _ask_claude(claude_prompt(learn, base), text,
+                       (text, languages.active_code(), languages.base_code()))
+
+
+def _ask_claude(system: str, user: str, key: tuple, first_line: bool = False,
+                lines: bool = False) -> str:
+    """Una pregunta al CLI de Claude (sin herramientas ni CLAUDE.md), en una
+    línea limpia; '' si no hay Claude o falla (y entonces 5 min sin intentarlo)."""
+    import subprocess
+    import time
+
+    global _CLAUDE_FAILED_AT
+    if key in _CLAUDE_CACHE:
+        return _CLAUDE_CACHE[key]
+    path = claude_path()
+    if not path or not claude_ready():
+        return ""
+    try:
+        r = subprocess.run(
+            [path, "-p", "--model", "opus", "--output-format", "text",
+             "--system-prompt", system, "--setting-sources", "", "--tools", "",
+             "--", user],
+            capture_output=True, text=True, timeout=_CLAUDE_TIMEOUT,
+            stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        _CLAUDE_FAILED_AT = time.time()
+        return ""
+    reply = r.stdout if r.returncode == 0 else ""
+    if first_line:
+        reply = next((l for l in reply.splitlines()
+                      if l.strip() and not l.strip().startswith("```")), "")
+    if lines:            # una línea por cosa, cada una limpia
+        out = "\n".join(c for c in (clean_claude_reply(l).lstrip("-*•0123456789. ").strip()
+                                     for l in reply.splitlines()) if c)
+    else:
+        out = clean_claude_reply(reply)
+    if not out:
+        _CLAUDE_FAILED_AT = time.time()
+    else:
+        if len(_CLAUDE_CACHE) > 2000:
+            _CLAUDE_CACHE.clear()
+        _CLAUDE_CACHE[key] = out
+    return out
+
+_FORMAT = (
+    "<word> (<dictionary form>): <meaning>\n"
+    "- <word>: the word exactly as it appears in the sentence (same spelling and ending).\n"
+    "- <dictionary form>: its dictionary form as it is used in this sentence, with everything "
+    "that belongs to it: reflexive pronoun, preposition with \"etwas\"/\"jemandem\" (or the "
+    "equivalent in that language), separated prefix; nouns with their article. Examples: "
+    "\"sich mit etwas abfinden\", \"auf jemanden warten\", \"etwas entlausen\", "
+    "\"die Niederlage\". A verb that takes an object gets \"etwas\"/\"jemanden\".\n")
+
+
+def _meaning(base: str) -> str:
+    """Como explica Clipout («etwas entlausen = to get rid of lice in something,
+    to delouse it»): qué significa, no solo la palabra equivalente."""
+    return (f"- <meaning>: in {base}, explain what it means the way you'd explain it to a "
+            "friend: a short phrase that makes the meaning clear, then the closest "
+            "equivalent word if there is one. Not just a one-word dictionary gloss, no list "
+            "of senses, no quotes. Match the meaning in this sentence.\n")
+
+
+def claude_word_prompt(learn: str, base: str) -> str:
+    """Una línea «palabra (forma de diccionario): significado», como la quiere
+    la tarjeta: la palabra de la frase en negrita delante (ver main._definition_html)."""
+    return (
+        f"You explain one word from a sentence to someone learning {learn}.\n"
+        "Reply with exactly one line in this form, nothing else:\n" + _FORMAT + _meaning(base) +
+        "Example: entlausen (etwas entlausen): to get rid of lice in something, to delouse it")
+
+
+def claude_word(word: str, sentence: str) -> str:
+    """La explicación de Claude de la palabra minada en su frase; '' si no se puede."""
+    from . import languages
+    word, sentence = word.strip(), sentence.strip()
+    if not word or not sentence:
+        return ""
+    learn = languages.profile().get("name", languages.active_code())
+    base = languages.BASE_NAMES.get(languages.base_code(), languages.base_code())
+    reply = _ask_claude(claude_word_prompt(learn, base),
+                        f"Sentence: {sentence}\nWord: {word}",
+                        ("word", word, sentence, languages.active_code(), languages.base_code()),
+                        first_line=True)
+    return reply.lstrip("-*• ").strip()
+
+
+def claude_key_words_prompt(learn: str, base: str) -> str:
+    """Tarjeta de frase entera: Claude elige las palabras que hay que aprender."""
+    return (
+        f"Someone learning {learn} (level B1-B2) saved this whole sentence as a flashcard.\n"
+        "Pick the 1 to 3 words or expressions in it that are most worth learning: idioms, "
+        "less common words, words used in a special sense. Skip easy everyday words and names.\n"
+        "Reply with one line per pick, nothing else:\n" + _FORMAT + _meaning(base) +
+        "Example: entlausen (etwas entlausen): to get rid of lice in something, to delouse it")
+
+
+def claude_key_words(sentence: str) -> str:
+    """Las palabras clave de una frase, explicadas, una por línea; '' si no se puede."""
+    from . import languages
+    sentence = sentence.strip()
+    if not sentence:
+        return ""
+    learn = languages.profile().get("name", languages.active_code())
+    base = languages.BASE_NAMES.get(languages.base_code(), languages.base_code())
+    out = _ask_claude(claude_key_words_prompt(learn, base), sentence,
+                      ("keys", sentence, languages.active_code(), languages.base_code()),
+                      lines=True)
+    return "\n".join([l for l in out.splitlines() if WORD_LINE.match(l)][:3])

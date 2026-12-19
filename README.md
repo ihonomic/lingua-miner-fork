@@ -32,6 +32,10 @@ language, plus where it came from and how common the word is.
 
 - 🎙️ **Transcription** with Whisper (fine-tuned Catalan model, or generic
   large-v3 / small) — or use the video's own `.srt` / YouTube subtitles.
+  Optional: **Cohere Transcribe 2**, more accurate and, on a Mac's GPU, much
+  faster (10 of the languages; not Catalan, Russian or Cantonese). Install it
+  with `uv sync --extra cohere`; it then shows up in the model menu and
+  downloads ~4 GB the first time.
 - 🖱️ **One-click mining**: click any subtitle word (or drag to select an
   expression) → editable Anki card with segment audio (ffmpeg-trimmed), video
   frame, sentence + translation, and the word's Wiktionary definition on the

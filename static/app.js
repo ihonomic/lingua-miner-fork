@@ -12,11 +12,18 @@ const api = async (path, opts = {}) => {
   return r.json();
 };
 let TOAST_T = null;
+// en pantalla completa solo se ve lo que está dentro del elemento a pantalla
+// completa: el aviso se muda allí, y vuelve al <body> al salir
+const toastHost = () => {
+  const t = $("toast"), host = document.fullscreenElement || document.body;
+  if (t.parentNode !== host) host.appendChild(t);
+};
 // el tercer argumento pinta un botón dentro del aviso. Lo pide el "deshacer"
 // del lector: dar un recuento sin marcha atrás es lo que hace que la gente
 // desconfíe de su propio contador.
 const toast = (msg, cls = "ok", accion = null) => {
   const t = $("toast");
+  toastHost();
   clearTimeout(TOAST_T);
   t.textContent = msg; t.className = cls; t.hidden = false;
   if (accion) {
@@ -479,7 +486,9 @@ async function openSession(sid, opts = {}) {
   // no está marcado); otra base lo re-traduce bajo demanda
   const base = SETTINGS?.base_language_effective || "es";
   SEGS.forEach((seg, i) => {
-    if (seg.text_es && (seg.es_b || "es") === base) ES_CACHE[i] = seg.text_es;
+    // con Claude elegido, las de OPUS-MT se rehacen (ver _segment_es)
+    const engineOk = (SETTINGS?.translator || "claude") !== "claude" || seg.es_t === "claude";
+    if (seg.text_es && (seg.es_b || "es") === base && engineOk) ES_CACHE[i] = seg.text_es;
   });
   // las sesiones de texto no tienen vídeo: van al lector, no al reproductor.
   // Netflix (asbplayer) tampoco: el vídeo está en Chrome, aquí los subtítulos.
@@ -655,8 +664,10 @@ $("transcribe-btn").onclick = async () => {
   try {
     const model = $("model-select").value;
     // los modelos grandes tardan horas en CPU: que nadie lo descubra a mitad
-    // turbo va a ~0,4× tiempo real: minutos, no horas, así que sin aviso
-    if (!model.includes("small") && model !== "turbo" && !confirm(t("tr.slow_confirm"))) return;
+    // turbo va a ~0,4× tiempo real: minutos, no horas, así que sin aviso;
+    // Cohere en la GPU del Mac va a ~58× tiempo real
+    if (!model.includes("small") && model !== "turbo" && model !== "cohere-2"
+        && !confirm(t("tr.slow_confirm"))) return;
     const r = await api(`/api/sessions/${SESSION.id}/transcribe`,
       { method: "POST", body: JSON.stringify({ model }) });
     if (r.error) { toast(errMsg(r), "err"); return; }
@@ -838,6 +849,7 @@ function toggleFullscreen() {
 }
 document.addEventListener("fullscreenchange", () => {
   $("fs-btn").classList.toggle("alt", !!document.fullscreenElement);
+  toastHost();
 });
 
 // ---------- render ----------
@@ -1784,6 +1796,7 @@ function applySettings() {
   setUILang(SETTINGS.ui_lang || "auto");         // "auto" → idioma del navegador
   $("set-ui-lang").value = SETTINGS.ui_lang || "auto";
   $("set-card-layout").value = SETTINGS.card_layout || "reading";
+  $("set-translator").value = SETTINGS.translator || "claude";
   $("set-card-sentences").value = String(SETTINGS.card_sentences || 1);
   $("set-card-examples").value = String(SETTINGS.card_examples ?? 2);
   // El servidor no ve navigator.languages, así que resuelve "auto" como inglés.
@@ -1840,6 +1853,7 @@ function applySettings() {
       "small": t("wh.small"),
       "yue-small": t("wh.yue_small"),
       "yue-large": t("wh.yue_large"),
+      "cohere-2": t("wh.cohere"),
     };
     $("model-select").innerHTML = wm.map((k) =>
       `<option value="${esc(k)}"${k === SETTINGS.default_whisper ? " selected" : ""}>${esc(WLBL[k] || k)}</option>`).join("");
@@ -2133,6 +2147,11 @@ $("set-ipa").onchange = () => saveSettings({ ipa_enabled: $("set-ipa").checked }
 $("set-online").onchange = () => saveSettings({ online_enabled: $("set-online").checked });
 $("set-ui-lang").onchange = () => saveSettings({ ui_lang: $("set-ui-lang").value });
 $("set-card-layout").onchange = () => saveSettings({ card_layout: $("set-card-layout").value });
+$("set-translator").onchange = async () => {
+  await saveSettings({ translator: $("set-translator").value });
+  // las traducciones ya mostradas eran del otro motor
+  if (SESSION) openSession(SESSION.id);
+};
 $("set-card-sentences").onchange = () => saveSettings({ card_sentences: parseInt($("set-card-sentences").value, 10) });
 $("set-card-examples").onchange = () => saveSettings({ card_examples: parseInt($("set-card-examples").value, 10) });
 $("set-audio-trim").onchange = () => saveSettings({ audio_trim: $("set-audio-trim").checked });

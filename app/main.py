@@ -383,7 +383,17 @@ def _respell_text(text: str) -> str:
 def _sentence_es(text: str) -> str:
     """translate.sentence() con las palabras escritas sin sus acentos ya
     corregidas (ver _respell_text). La línea original no cambia."""
-    return translate.sentence(_respell_text(text))
+    return _sentence_es_by(text)[0]
+
+
+def _sentence_es_by(text: str) -> tuple[str, str]:
+    """La traducción y quién la hizo: "claude" si el ajuste lo pide y Claude
+    responde; si no, OPUS-MT ("opus")."""
+    if _settings().get("translator") == "claude" and translate.claude_ready():
+        out = translate.claude_sentence(text)
+        if out:
+            return out, "claude"
+    return translate.sentence(_respell_text(text)), "opus"
 
 
 def _noun_es(lemma: str, genus: str) -> str:
@@ -456,9 +466,14 @@ def _segment_es(sid: str, idx: int) -> str:
     base = languages.base_code()
     # el caché guarda en qué idioma base se tradujo ("es" si no está marcado,
     # que es lo que eran las traducciones históricas); otra base lo invalida
-    if segs[idx].get("text_es") and segs[idx].get("es_b", "es") == base:
+    # con Claude elegido (y disponible), una traducción vieja de OPUS-MT se rehace
+    want = _settings().get("translator") if translate.claude_ready() else "opus"
+    def cached(seg: dict) -> bool:
+        return bool(seg.get("text_es") and seg.get("es_b", "es") == base
+                    and (want != "claude" or seg.get("es_t") == "claude"))
+    if cached(segs[idx]):
         return segs[idx]["text_es"]
-    es = _sentence_es(segs[idx]["text"])
+    es, engine = _sentence_es_by(segs[idx]["text"])
     with db.LOCK:
         s2 = db.get_session(CON, sid)
         if not s2:
@@ -467,9 +482,10 @@ def _segment_es(sid: str, idx: int) -> str:
         if (not 0 <= idx < len(segs2)
                 or segs2[idx].get("text") != segs[idx]["text"]):
             return es                      # retranscrito entre medias: no pisar
-        if not segs2[idx].get("text_es") or segs2[idx].get("es_b", "es") != base:
+        if es and not cached(segs2[idx]):
             segs2[idx]["text_es"] = es
             segs2[idx]["es_b"] = base
+            segs2[idx]["es_t"] = engine
             db.update_transcript(CON, sid, json.dumps(segs2), s2["model_size"],
                                  s2["srt_source"], s2.get("tok_version") or 0)
     return es
@@ -499,6 +515,9 @@ DEFAULT_SETTINGS = {
     # plantilla de las tarjetas en Anki: "reading" (palabra y frase delante)
     # o "listening" (delante solo imagen y audio, para entrenar el oído)
     "card_layout": "reading",
+    # traducción de frases: "claude" (Claude Code; OPUS-MT si no responde) u
+    # "opus" (OPUS-MT, sin conexión)
+    "translator": "claude",
     # La frase entera a Anki (KeyboardEvent.code): ⇧ derecha, junto a las flechas
     "sentence_key": "ShiftRight",
     "keymap": {"prev": "a", "next": "d", "replay": "s", "mine": "q",
@@ -1083,7 +1102,8 @@ def do_transcribe(sid: str, req: TranscribeReq):
     s = db.get_session(CON, sid)
     if not s:
         return JSONResponse({"error": "not found"}, status_code=404)
-    if not req.use_sidecar and req.model not in languages.profile()["whisper_models"]:
+    from . import transcribe as T
+    if not req.use_sidecar and req.model not in T.available_models(languages.active_code()):
         return _err("err.model_lang",
                     f"modelo «{req.model}» no disponible para este idioma",
                     args=(req.model,))
@@ -1276,13 +1296,68 @@ def _rank_glosses(glosses: list[tuple[str, str]], pos: str,
     return match + rest
 
 
-def _definition(selection: str, lemma: str, pos: str) -> str:
+def _definition(selection: str, lemma: str, pos: str, sentence: str = "") -> str:
     """Todas las glosas del Wikcionario, para el reverso de la tarjeta.
 
     El popup las enseñaba («clipping of Trabant (East German make of car)»)
     pero no llegaban a Anki, y el traductor no sabe de palabras así: «Trabi»
     salía como «Trabi»."""
-    return _html_lines(_definition_text(selection, lemma, pos))
+    return _definition_html(_with_explanation(_explain_word(selection, sentence),
+                                         _definition_text(selection, lemma, pos)))
+
+
+def _explain_keys(sentence: str) -> str:
+    """Tarjeta de frase entera: Claude elige y explica sus 1-3 palabras clave,
+    una por línea (con el mismo ajuste que _explain_word)."""
+    if (not sentence or _settings().get("translator") != "claude"
+            or not translate.claude_ready()):
+        return ""
+    return translate.claude_key_words(sentence)
+
+
+def _explain_word(selection: str, sentence: str) -> str:
+    """Primera línea de la definición, como en Clipout: Claude explica la
+    palabra minada en su frase («sich in Schale werfen = to get dressed
+    up…»). Solo con el ajuste «translator» en Claude y Claude disponible."""
+    if (not sentence or _settings().get("translator") != "claude"
+            or not translate.claude_ready()):
+        return ""
+    return translate.claude_word(selection, sentence)
+
+
+_EXPLAIN_POOL = None
+
+
+def _explain_later(selection: str, sentence: str, whole: bool = False):
+    """_explain_word (o _explain_keys, frase entera) en segundo plano: corre a
+    la vez que la traducción de la frase (las dos tardan unos segundos)."""
+    global _EXPLAIN_POOL
+    from concurrent.futures import ThreadPoolExecutor
+    if _EXPLAIN_POOL is None:
+        _EXPLAIN_POOL = ThreadPoolExecutor(max_workers=4)
+    if whole:
+        return _EXPLAIN_POOL.submit(_explain_keys, sentence)
+    return _EXPLAIN_POOL.submit(_explain_word, selection, sentence)
+
+
+def _definition_html(text: str) -> str:
+    """_html_lines para la definición: en las líneas de Claude («geschunden
+    (sich schinden): to work…») la palabra de la frase va en negrita."""
+    import html
+    out = []
+    for line in (x.strip() for x in (text or "").splitlines()):
+        if not line:
+            continue
+        m = translate.WORD_LINE.match(line)
+        out.append(f"<b>{html.escape(m['word'])}</b> ({html.escape(m['form'])}): "
+                   f"{html.escape(m['meaning'])}" if m else html.escape(line))
+    return "<br>".join(out)
+
+
+def _with_explanation(explained: str, glosses: str) -> str:
+    """La explicación de Claude; sin ella, las glosas del Wikcionario (que
+    son todas las acepciones, casi siempre de más: «Takt» → «tact»…)."""
+    return explained or glosses
 
 
 def _definition_text(selection: str, lemma: str, pos: str) -> str:
@@ -1632,6 +1707,7 @@ def _build_preview(s: dict, segment_index: int, selection: str,
     info = _SENTENCE_INFO if whole else _word_info(selection, seg["text"])
     lemma, pos = info["lemma"], info["pos"]
     z = 0.0 if whole else nlp.zipf(selection)
+    explain = _explain_later(selection, frase, whole)
     senses = (_senses(selection, lemma)
               if languages.spanish_sources_active() and not whole else [])
     frase_es = _sentence_es(frase)
@@ -1645,7 +1721,8 @@ def _build_preview(s: dict, segment_index: int, selection: str,
         "frase": frase,
         "frase_es": frase_es,
         # una frase entera no tiene lema ni entrada en el diccionario
-        "definicio": "" if whole else _definition_text(selection, lemma, pos),
+        "definicio": explain.result() if whole else _with_explanation(
+            explain.result(), _definition_text(selection, lemma, pos)),
         "exemples": ("" if whole
                      else "\n".join(_examples_for(lemma, s["id"], frase))),
         "freq_zipf": z, "freq_rank": "" if whole else nlp.freq_badge(z),
@@ -1688,6 +1765,7 @@ def _text_preview(s: dict, segs: list, idx: int, selection: str,
     info = _SENTENCE_INFO if whole else _word_info(selection, frase)
     lemma, pos = info["lemma"], info["pos"]
     z = 0.0 if whole else nlp.zipf(selection)
+    explain = _explain_later(selection, frase, whole)
     senses = (_senses(selection, lemma)
               if languages.spanish_sources_active() and not whole else [])
     frase_es = _sentence_es(frase)
@@ -1700,7 +1778,8 @@ def _text_preview(s: dict, segs: list, idx: int, selection: str,
         "active": _active_sense(senses[:8], frase_es, word_es),
         "frase": frase,
         "frase_es": frase_es,
-        "definicio": "" if whole else _definition_text(selection, lemma, pos),
+        "definicio": explain.result() if whole else _with_explanation(
+            explain.result(), _definition_text(selection, lemma, pos)),
         "exemples": ("" if whole
                      else "\n".join(_examples_for(lemma, s["id"], frase))),
         "freq_zipf": z, "freq_rank": "" if whole else nlp.freq_badge(z),
@@ -1766,7 +1845,7 @@ def card_mine(req: MineReq):
         freq_rank=p["freq_rank"], audio_file=p["audio_file"],
         image_file=p["clip_file"] or p["image_file"], font=p["font"],
         language=_lang(),
-        definicio=_html_lines(p["definicio"]),
+        definicio=_definition_html(p["definicio"]),
         exemples=_html_lines(p["exemples"]))
     if p["lema"]:
         db.mark_learning_if_new(CON, p["lema"], _lang())
@@ -1810,10 +1889,10 @@ def create_card(req: CardReq):
                          image_file=req.image_file, font=req.font,
                          language=_lang(),
                          # una frase entera no tiene lema ni entrada en el diccionario
-                         definicio=((_definition(req.paraula, req.lema, req.pos)
+                         definicio=((_definition(req.paraula, req.lema, req.pos, req.frase)
                                      if req.lema else "")
                                     if req.definicio is None
-                                    else _html_lines(req.definicio)),
+                                    else _definition_html(req.definicio)),
                          exemples=_html_lines(req.exemples),
                          notes=_html_lines(req.notes))
     if req.lema:
@@ -1950,10 +2029,11 @@ def _enrich_note(note: dict) -> dict | None:
         info = _guarded(_word_info, word, frase, default=None) or {
             "lemma": word.lower(), "pos": "", "headword": "", "word_es": ""}
         lemma, pos = info["lemma"], info["pos"]
-        if empty("ParaulaES"):
-            f["ParaulaES"] = esc(_card_word(info))
         if empty("Definicio"):
-            f["Definicio"] = _guarded(_definition, word, lemma, pos)
+            f["Definicio"] = _guarded(_definition, word, lemma, pos, frase)
+        # con la explicación de Claude, la traducción suelta sobra (anki.build_note)
+        if empty("ParaulaES") and "<b>" not in (f.get("Definicio") or ""):
+            f["ParaulaES"] = esc(_card_word(info))
         if empty("Exemples"):
             ex = _guarded(_examples_for, lemma, _ASB_SESSION, frase, default=[])
             f["Exemples"] = _html_lines("\n".join(ex))
@@ -2763,7 +2843,9 @@ def _settings_payload() -> dict:
     # modelos Whisper del idioma activo, para que el selector de la UI no
     # ofrezca opciones de otro idioma (p. ej. el modelo catalán AINA en alemán)
     prof = languages.profile()
-    s["whisper_models"] = list(prof["whisper_models"].keys())
+    # + Cohere Transcribe 2 si el idioma lo admite y el extra está instalado
+    from . import transcribe as T
+    s["whisper_models"] = T.available_models(languages.active_code())
     s["default_whisper"] = prof["default_whisper"]
     # idiomas base disponibles para el idioma de estudio activo
     s["bases"] = [{"code": b, "name": languages.BASE_NAMES.get(b, b)}
@@ -2792,7 +2874,7 @@ _SETTING_TYPES = {
     "card_examples": int,
     "base_language": str, "rec_min_zipf": (int, float),
     "reader_mark_known": bool, "card_layout": str, "deck_by_lang": dict,
-    "sentence_key": str,
+    "sentence_key": str, "translator": str,
 }
 # Teclas con función fija en el reproductor (ver el handler de app.js)
 _FIXED_KEYS = {"Space", "Enter", "Escape", "Tab", "ArrowLeft", "ArrowRight",
@@ -2822,6 +2904,8 @@ def post_settings(body: dict):
                                 status_code=400)
     if "ui_lang" in body and body["ui_lang"] not in ("auto", "es", "ca", "en"):
         return JSONResponse({"error": "ui_lang no soportado"}, status_code=400)
+    if "translator" in body and body["translator"] not in ("claude", "opus"):
+        return JSONResponse({"error": "translator no soportado"}, status_code=400)
     if "card_layout" in body and body["card_layout"] not in anki.CARD_LAYOUTS:
         return JSONResponse({"error": "card_layout no soportado"}, status_code=400)
     if ("base_language" in body and body["base_language"] != "auto"

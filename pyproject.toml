@@ -1,6 +1,6 @@
 [project]
 name = "lingua-miner"
-version = "1.43.0"
+version = "1.44.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
   "fastapi>=0.115",
@@ -34,6 +34,17 @@ dependencies = [
   "platformdirs>=4.0",
   # exportar tarjetas a .apkg sin AnkiConnect (app/apkg.py)
   "genanki>=0.13",
+]
+
+[project.optional-dependencies]
+# Cohere Transcribe 2 (app/transcribe.py, modelo «cohere-2»): torch pesa ~1 GB,
+# por eso no va en la instalación normal ni en la imagen de Docker (allí, sin
+# GPU, va a solo ~4× tiempo real). En el Mac: uv sync --extra cohere
+cohere = [
+  "torch>=2.5",
+  "torchaudio>=2.5",
+  "transformers[audio]>=5.27",
+  "accelerate>=1.0",
 ]
 
 [dependency-groups]
