@@ -1178,6 +1178,7 @@ async function openPopup(segIndex, selection, anchorEl, pin) {
   $("wp-senses").innerHTML = "";
   $("wp-examples").innerHTML = "";
   $("wp-gloss").hidden = true; $("wp-gloss").innerHTML = "";
+  $("wp-explain").hidden = true; $("wp-explain").innerHTML = "";
   $("wp-def").hidden = true; $("wp-def").textContent = "";
   $("wp-word-es").textContent = "";
   $("wp-sentence-es").textContent = "";
@@ -1203,6 +1204,30 @@ async function openPopup(segIndex, selection, anchorEl, pin) {
   markStatusButtons(stOf(r.lemma));
   renderPopupLookup(r);
   if (POP.anchor) positionPopup(POP.anchor);   // recolocar con la altura final
+  explainPopup(selection, segIndex);
+}
+
+// La explicación de Claude llega aparte (~2 s): el popup se abre ya y la línea
+// aparece después. Con ella, el «→ traducción» de OPUS sobra (y a menudo
+// falla: «abgeworben» → «advertise»); sin ella, se queda.
+const EXPLAIN_CACHE = {};
+async function explainPopup(selection, segIndex) {
+  if ((SETTINGS?.translator || "claude") !== "claude") return;
+  const key = segIndex + ":" + selection;
+  if (EXPLAIN_CACHE[key] === undefined) {
+    const r = await api("/api/lookup/explain", {
+      method: "POST",
+      body: JSON.stringify({ selection, sentence: SEGS[segIndex].text }),
+    }).catch(() => ({}));
+    EXPLAIN_CACHE[key] = r?.html || "";
+  }
+  if (!POP || POP.whole || POP.selection !== selection || POP.segIndex !== segIndex) return;
+  const html = EXPLAIN_CACHE[key];
+  if (!html) return;
+  $("wp-explain").innerHTML = html;               // ya escapado en el servidor
+  $("wp-explain").hidden = false;
+  $("wp-foot").hidden = true;
+  if (POP.anchor) positionPopup(POP.anchor);
 }
 
 // El mismo popup con la frase entera (↑): la frase, su traducción y los
@@ -1211,7 +1236,7 @@ async function openPopup(segIndex, selection, anchorEl, pin) {
 function setPopupWhole(on) {
   $("word-pop").classList.toggle("whole", on);
   for (const id of ["wp-status", "wp-foot", "wp-level", "wp-sentence-ca"]) $(id).hidden = on;
-  if (on) for (const id of ["wp-say", "wp-dict", "wp-conj-btn", "wp-gloss", "wp-userdefs", "wp-def"])
+  if (on) for (const id of ["wp-say", "wp-dict", "wp-conj-btn", "wp-gloss", "wp-userdefs", "wp-def", "wp-explain"])
     $(id).hidden = true;
 }
 async function openSentencePopup(segIndex, anchorEl) {
@@ -1797,6 +1822,7 @@ function applySettings() {
   $("set-ui-lang").value = SETTINGS.ui_lang || "auto";
   $("set-card-layout").value = SETTINGS.card_layout || "reading";
   $("set-translator").value = SETTINGS.translator || "claude";
+  $("set-explain-in").value = SETTINGS.explain_in || "learn";
   $("set-card-sentences").value = String(SETTINGS.card_sentences || 1);
   $("set-card-examples").value = String(SETTINGS.card_examples ?? 2);
   // El servidor no ve navigator.languages, así que resuelve "auto" como inglés.
@@ -2151,6 +2177,10 @@ $("set-translator").onchange = async () => {
   await saveSettings({ translator: $("set-translator").value });
   // las traducciones ya mostradas eran del otro motor
   if (SESSION) openSession(SESSION.id);
+};
+$("set-explain-in").onchange = async () => {
+  await saveSettings({ explain_in: $("set-explain-in").value });
+  for (const k in EXPLAIN_CACHE) delete EXPLAIN_CACHE[k];   // eran del otro idioma
 };
 $("set-card-sentences").onchange = () => saveSettings({ card_sentences: parseInt($("set-card-sentences").value, 10) });
 $("set-card-examples").onchange = () => saveSettings({ card_examples: parseInt($("set-card-examples").value, 10) });

@@ -276,6 +276,7 @@
           <div id="wp-sentence-es"></div>
           <div id="wp-sentence-ca"></div>
         </div>
+        <div id="wp-explain" hidden></div>
         <div id="wp-senses"></div>
         <div id="wp-gloss" hidden></div>
         <div id="wp-userdefs" hidden></div>
@@ -343,6 +344,11 @@
         <select id="set-translator">
           <option value="claude" data-i18n="set.tr_claude">Claude (OPUS-MT si Claude no responde)</option>
           <option value="opus" data-i18n="set.tr_opus">OPUS-MT (sin conexión)</option>
+        </select></div>
+      <div class="set-row"><label data-i18n="set.explain_in">Explicar palabras en</label>
+        <select id="set-explain-in">
+          <option value="learn" data-i18n="set.ex_learn">el idioma que aprendes, con palabras fáciles</option>
+          <option value="base" data-i18n="set.ex_base">tu idioma base</option>
         </select></div>
       <p class="dim" data-i18n="set.translator_note">Claude entiende expresiones y lenguaje coloquial, pero tarda unos segundos por frase. También explica la palabra minada en la tarjeta (primera línea de la definición). Las palabras sueltas se traducen siempre con OPUS-MT.</p>
     </section>

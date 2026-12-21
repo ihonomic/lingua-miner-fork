@@ -67,7 +67,7 @@ def test_sentence_cards_get_the_key_words():
     with patch("app.main.translate.claude_ready", return_value=True), \
             patch("app.main.translate.claude_key_words", return_value="a = b\nc = d") as k:
         assert main._explain_keys("Ihr werft euch in Schale.") == "a = b\nc = d"
-        k.assert_called_once_with("Ihr werft euch in Schale.")
+        k.assert_called_once_with("Ihr werft euch in Schale.", True)
     assert main._explain_keys("Ihr werft euch in Schale.") == ""     # sin Claude
     p = translate.claude_key_words_prompt("Deutsch", "English")
     assert "1 to 3" in p and "into" not in p
@@ -92,3 +92,37 @@ def test_with_claude_the_word_card_drops_the_opus_word_translation():
     whole = {**card, "paraula": "Ein paar Takte.", "paraula_es": "A few bars.",
              "definicio": "<b>Takte</b> (der Takt): bars"}  # frase entera: es SU traducción
     assert anki.build_note(whole, "D")["fields"]["ParaulaES"] == "A few bars."
+
+
+def test_the_word_popup_gets_the_claude_line_in_bold(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main
+    monkeypatch.setattr(main, "_explain_word", lambda sel, sent:
+                        "abgeworben (jemanden abwerben): to lure someone away, to poach them")
+    r = TestClient(main.app).post("/api/lookup/explain",
+                                  json={"selection": "abgeworben", "sentence": "abgeworben. Hier"})
+    assert r.json()["html"] == ("<b>abgeworben</b> (jemanden abwerben): "
+                                "to lure someone away, to poach them")
+
+
+def test_the_word_popup_stays_empty_without_claude(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main
+    monkeypatch.setattr(main, "_explain_word", lambda sel, sent: "")
+    r = TestClient(main.app).post("/api/lookup/explain", json={"selection": "x", "sentence": "x y"})
+    assert r.json()["html"] == ""
+
+
+def test_words_are_explained_in_simple_german_or_in_english_by_setting():
+    simple = translate.claude_word_prompt("German", "English", True)
+    assert "in simple German" in simple and "verlegen" in simple and "delouse" not in simple
+    base = translate.claude_word_prompt("German", "English", False)
+    assert "in English" in base and "delouse" in base and "simple German" not in base
+    with patch("app.main.translate.claude_ready", return_value=True), \
+            patch("app.main.translate.claude_word", return_value="X = y") as w:
+        main._explain_word("Schale", "Ihr werft euch in Schale.")
+        assert w.call_args.args[2] is True                          # por defecto: alemán fácil
+        main.post_settings({"explain_in": "base"})
+        main._explain_word("Schale", "Ihr werft euch in Schale.")
+        assert w.call_args.args[2] is False
+    assert main.post_settings({"explain_in": "klingon"}).status_code == 400

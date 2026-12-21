@@ -289,25 +289,40 @@ _FORMAT = (
     "\"die Niederlage\". A verb that takes an object gets \"etwas\"/\"jemanden\".\n")
 
 
-def _meaning(base: str) -> str:
-    """Como explica Clipout («etwas entlausen = to get rid of lice in something,
-    to delouse it»): qué significa, no solo la palabra equivalente."""
+def _meaning(learn: str, base: str, simple: bool) -> str:
+    """Qué significa la palabra, no solo su equivalente. simple: en el idioma
+    que se aprende con palabras fáciles («verlegen: etwas irgendwohin legen und
+    dann nicht mehr wissen, wo es ist»); si no, en la lengua base, como en
+    Clipout («etwas entlausen = to get rid of lice in something»). El ajuste
+    «explain_in» elige; la traducción de la frase sigue en la lengua base."""
+    if simple:
+        return (f"- <meaning>: in simple {learn} (easy everyday words, level A2-B1), explain what "
+                "it means the way you'd explain it to a friend: one short phrase that makes the "
+                "meaning clear. Do not translate it to another language, not a synonym that is "
+                "harder than the word itself, no list of senses, no quotes. Match the meaning in "
+                "this sentence.\n")
     return (f"- <meaning>: in {base}, explain what it means the way you'd explain it to a "
             "friend: a short phrase that makes the meaning clear, then the closest "
             "equivalent word if there is one. Not just a one-word dictionary gloss, no list "
             "of senses, no quotes. Match the meaning in this sentence.\n")
 
 
-def claude_word_prompt(learn: str, base: str) -> str:
+def _example(simple: bool) -> str:
+    return ("Example: verlegt (etwas verlegen): etwas irgendwohin legen und dann nicht mehr "
+            "wissen, wo es ist" if simple else
+            "Example: entlausen (etwas entlausen): to get rid of lice in something, to delouse it")
+
+
+def claude_word_prompt(learn: str, base: str, simple: bool = True) -> str:
     """Una línea «palabra (forma de diccionario): significado», como la quiere
     la tarjeta: la palabra de la frase en negrita delante (ver main._definition_html)."""
     return (
         f"You explain one word from a sentence to someone learning {learn}.\n"
-        "Reply with exactly one line in this form, nothing else:\n" + _FORMAT + _meaning(base) +
-        "Example: entlausen (etwas entlausen): to get rid of lice in something, to delouse it")
+        "Reply with exactly one line in this form, nothing else:\n" + _FORMAT + _meaning(learn, base, simple) +
+        _example(simple))
 
 
-def claude_word(word: str, sentence: str) -> str:
+def claude_word(word: str, sentence: str, simple: bool = True) -> str:
     """La explicación de Claude de la palabra minada en su frase; '' si no se puede."""
     from . import languages
     word, sentence = word.strip(), sentence.strip()
@@ -315,24 +330,24 @@ def claude_word(word: str, sentence: str) -> str:
         return ""
     learn = languages.profile().get("name", languages.active_code())
     base = languages.BASE_NAMES.get(languages.base_code(), languages.base_code())
-    reply = _ask_claude(claude_word_prompt(learn, base),
+    reply = _ask_claude(claude_word_prompt(learn, base, simple),
                         f"Sentence: {sentence}\nWord: {word}",
-                        ("word", word, sentence, languages.active_code(), languages.base_code()),
+                        ("word", word, sentence, languages.active_code(), languages.base_code(), simple),
                         first_line=True)
     return reply.lstrip("-*• ").strip()
 
 
-def claude_key_words_prompt(learn: str, base: str) -> str:
+def claude_key_words_prompt(learn: str, base: str, simple: bool = True) -> str:
     """Tarjeta de frase entera: Claude elige las palabras que hay que aprender."""
     return (
         f"Someone learning {learn} (level B1-B2) saved this whole sentence as a flashcard.\n"
         "Pick the 1 to 3 words or expressions in it that are most worth learning: idioms, "
         "less common words, words used in a special sense. Skip easy everyday words and names.\n"
-        "Reply with one line per pick, nothing else:\n" + _FORMAT + _meaning(base) +
-        "Example: entlausen (etwas entlausen): to get rid of lice in something, to delouse it")
+        "Reply with one line per pick, nothing else:\n" + _FORMAT + _meaning(learn, base, simple) +
+        _example(simple))
 
 
-def claude_key_words(sentence: str) -> str:
+def claude_key_words(sentence: str, simple: bool = True) -> str:
     """Las palabras clave de una frase, explicadas, una por línea; '' si no se puede."""
     from . import languages
     sentence = sentence.strip()
@@ -340,7 +355,7 @@ def claude_key_words(sentence: str) -> str:
         return ""
     learn = languages.profile().get("name", languages.active_code())
     base = languages.BASE_NAMES.get(languages.base_code(), languages.base_code())
-    out = _ask_claude(claude_key_words_prompt(learn, base), sentence,
-                      ("keys", sentence, languages.active_code(), languages.base_code()),
+    out = _ask_claude(claude_key_words_prompt(learn, base, simple), sentence,
+                      ("keys", sentence, languages.active_code(), languages.base_code(), simple),
                       lines=True)
     return "\n".join([l for l in out.splitlines() if WORD_LINE.match(l)][:3])

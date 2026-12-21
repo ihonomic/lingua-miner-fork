@@ -381,6 +381,10 @@ video { width: 100%; max-height: 56vh; background: #000; display: block; }
 #wp-senses .sense.active { outline: 2px solid var(--vio); }
 #wp-foot { display: flex; align-items: center; gap: 8px; margin: 8px 0 2px; font-weight: 600; }
 #wp-word-es { color: var(--fg); }
+/* la explicación de Claude: como en la tarjeta, en cursiva y la palabra en negrita */
+#wp-explain { font-style: italic; font-size: 14px; line-height: 1.45; margin: 8px 0 4px;
+  padding: 8px 11px; border: 1px solid var(--line); border-radius: 10px; }
+#wp-explain b { color: var(--vio); }
 #wp-status { display: flex; gap: 4px; margin: 10px 0 2px; }
 #wp-status button { flex: 1; font-size: 11.5px; padding: 6px 3px; border-radius: 999px; text-transform: none; }
 #wp-status button.on[data-st="unknown"] { background: var(--red); color: #fff; border-color: transparent; }

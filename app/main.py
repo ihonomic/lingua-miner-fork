@@ -518,6 +518,7 @@ DEFAULT_SETTINGS = {
     # traducción de frases: "claude" (Claude Code; OPUS-MT si no responde) u
     # "opus" (OPUS-MT, sin conexión)
     "translator": "claude",
+    "explain_in": "learn",
     # La frase entera a Anki (KeyboardEvent.code): ⇧ derecha, junto a las flechas
     "sentence_key": "ShiftRight",
     "keymap": {"prev": "a", "next": "d", "replay": "s", "mine": "q",
@@ -1312,7 +1313,7 @@ def _explain_keys(sentence: str) -> str:
     if (not sentence or _settings().get("translator") != "claude"
             or not translate.claude_ready()):
         return ""
-    return translate.claude_key_words(sentence)
+    return translate.claude_key_words(sentence, _simple_explanations())
 
 
 def _explain_word(selection: str, sentence: str) -> str:
@@ -1322,7 +1323,13 @@ def _explain_word(selection: str, sentence: str) -> str:
     if (not sentence or _settings().get("translator") != "claude"
             or not translate.claude_ready()):
         return ""
-    return translate.claude_word(selection, sentence)
+    return translate.claude_word(selection, sentence, _simple_explanations())
+
+
+def _simple_explanations() -> bool:
+    """Ajuste «explain_in»: «learn» (por defecto) explica las palabras en el
+    idioma que se aprende, con palabras fáciles; «base», en la lengua base."""
+    return _settings().get("explain_in", "learn") != "base"
 
 
 _EXPLAIN_POOL = None
@@ -1412,6 +1419,15 @@ def lookup(req: LookupReq):
         "ipa": ipa.ipa(req.selection),
         "tts": piper_tts.available(),
     }
+
+
+@app.post("/api/lookup/explain")
+def lookup_explain(req: LookupReq):
+    """La línea de Claude para el popup de palabra («abgeworben (jemanden
+    abwerben): to lure someone away…»), aparte de /api/lookup para que el
+    popup no espere los ~2 s de Claude. Vacía si el traductor no es Claude o
+    Claude no responde: el popup se queda con la traducción de OPUS."""
+    return {"html": _definition_html(_explain_word(req.selection, req.sentence))}
 
 
 class UserDictReq(BaseModel):
@@ -2874,7 +2890,7 @@ _SETTING_TYPES = {
     "card_examples": int,
     "base_language": str, "rec_min_zipf": (int, float),
     "reader_mark_known": bool, "card_layout": str, "deck_by_lang": dict,
-    "sentence_key": str, "translator": str,
+    "sentence_key": str, "translator": str, "explain_in": str,
 }
 # Teclas con función fija en el reproductor (ver el handler de app.js)
 _FIXED_KEYS = {"Space", "Enter", "Escape", "Tab", "ArrowLeft", "ArrowRight",
@@ -2906,6 +2922,8 @@ def post_settings(body: dict):
         return JSONResponse({"error": "ui_lang no soportado"}, status_code=400)
     if "translator" in body and body["translator"] not in ("claude", "opus"):
         return JSONResponse({"error": "translator no soportado"}, status_code=400)
+    if "explain_in" in body and body["explain_in"] not in ("learn", "base"):
+        return JSONResponse({"error": "explain_in no soportado"}, status_code=400)
     if "card_layout" in body and body["card_layout"] not in anki.CARD_LAYOUTS:
         return JSONResponse({"error": "card_layout no soportado"}, status_code=400)
     if ("base_language" in body and body["base_language"] != "auto"
