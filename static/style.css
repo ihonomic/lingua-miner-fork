@@ -207,7 +207,10 @@ video { width: 100%; max-height: 56vh; background: #000; display: block; }
   font-size: calc(24px * var(--sub-scale, 1)); line-height: 1.45; color: #fff;
   text-shadow: 0 1px 3px #000; max-width: 92%; overflow: hidden;
 }
-#overlay-ca.longtext { font-size: calc(16px * var(--sub-scale, 1)); line-height: 1.35; }
+/* un subtítulo largo se parte en 2-3 líneas parejas, como en el cine, en vez
+   de una sola línea de punta a punta en letra diminuta (el ojo no la sigue) */
+#overlay-ca { max-width: min(92%, 34em); text-wrap: balance; }
+#overlay-ca.longtext { font-size: calc(20px * var(--sub-scale, 1)); line-height: 1.4; }
 #overlay-es {
   display: block; margin: 7px auto 0; font-size: calc(16.5px * var(--sub-scale, 1));
   color: #c8cbe0; background: #05060aa8;

@@ -797,6 +797,7 @@ function updateComp() {
 
 // ---------- toggles ----------
 $("dual-btn").onclick = () => setDual(!DUAL);
+$("subs-btn").onclick = () => setHideSubs(!HIDE_CA);
 $("autopause-btn").onclick = () => setAutopause(!AUTOPAUSE);
 $("condensed-btn").onclick = () => setCondensed(!CONDENSED);
 $("offset-minus").onclick = () => bumpOffset(-0.1);
@@ -809,6 +810,13 @@ $("speed-btn").onclick = () => {
   $("speed-btn").textContent = SPEEDS[SPEED_IX] + "×";
 };
 
+// W o el botón junto al dual: sin subtítulo, para escuchar; el botón
+// encendido recuerda que está oculto
+function setHideSubs(v) {
+  HIDE_CA = v;
+  $("subs-btn").classList.toggle("on", v);
+  renderOverlay();
+}
 function setDual(v) {
   DUAL = v;
   $("dual-btn").classList.toggle("on", v);
@@ -1567,7 +1575,9 @@ function sentenceToAnki(show = false) {
   const inReader = !$("reader").hidden;
   const seg = inReader ? (readerOne() ? READ_ONE : -1) : CUR;
   if (seg < 0 || !SEGS[seg]) { toast(t("ts.no_sentence"), "err"); return true; }
-  if (show) openSentencePopup(seg, inReader ? $("reader-page") : $("overlay-ca"));
+  // con el subtítulo oculto (W) el popup se ancla a su sitio, no al texto
+  // escondido (mide 0×0 y el popup acababa arriba a la izquierda)
+  if (show) openSentencePopup(seg, inReader ? $("reader-page") : $(HIDE_CA ? "overlay-sub" : "overlay-ca"));
   else mineQuick(seg, "", "", true);
   return true;
 }
@@ -1637,7 +1647,7 @@ document.addEventListener("keydown", (e) => {
   else if (act === "subs") {
     e.preventDefault();
     if (e.shiftKey) { HIDE_ES = !HIDE_ES; $("overlay-es").hidden = !DUAL || HIDE_ES; }
-    else { HIDE_CA = !HIDE_CA; renderOverlay(); }
+    else setHideSubs(!HIDE_CA);
   }
   else if (act === "browser") toggleBrowser();
   else if (act === "copy" && CUR >= 0) {
