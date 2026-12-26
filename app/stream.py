@@ -62,7 +62,7 @@ def _progressive(info: dict) -> list[dict]:
                     # pista de audio: la ARD sirve cada altura 4 veces (normal,
                     # «Klare Sprache», audiodescripción, original); antes ganaba
                     # la primera de la lista, «Klare Sprache»
-                    "track": f.get("language") or "",
+                    "track": track_id(f),
                     "pref": f.get("language_preference") or 0})
     # dedupe por (pista, altura), quedándose con el primero
     seen, uniq = set(), []
@@ -72,6 +72,34 @@ def _progressive(info: dict) -> list[dict]:
         seen.add((f["track"], f["height"]))
         uniq.append(f)
     return uniq
+
+
+AD = "-audio-description"
+
+
+def track_id(f: dict) -> str:
+    """La pista de audio de un formato de yt-dlp. La ARD la pone en el idioma
+    («deu-audio-description»); el ZDF deja «deu» y la marca en format_note
+    («ad», junto a «main» y «ot»), así que la audiodescripción se confundía
+    con el sonido normal. Las dos acaban con el mismo nombre."""
+    lang = f.get("language") or ""
+    note = (f.get("format_note") or "").lower()
+    if lang and AD not in lang and (note == "ad" or "audiodeskription" in note
+                                    or "audio description" in note):
+        return lang + AD
+    return lang
+
+
+def format_filter(track: str) -> str:
+    """Filtro de formato de yt-dlp para descargar una pista ('' si no hay):
+    por idioma (ARD) o, para la audiodescripción, por idioma + «ad» (ZDF)."""
+    import re
+    if not track or not re.fullmatch(r"[\w-]+", track):
+        return ""
+    sel = [f"[language={track}]"]
+    if track.endswith(AD):
+        sel.append(f"[language={track[:-len(AD)]}][format_note=ad]")
+    return "".join(f"b{s}[height<=720][ext=mp4]/b{s}[ext=mp4]/" for s in sel)
 
 
 def tracks_of(formats: list[dict]) -> list[str]:

@@ -38,3 +38,17 @@ def test_one_track_or_untagged_formats_offer_no_choice():
     assert stream.tracks_of(stream._progressive(one)) == []
     untagged = {"formats": [_f(None, 720, None, "a")]}
     assert stream.tracks_of(stream._progressive(untagged)) == []
+
+
+def test_zdf_marks_the_audio_description_in_the_note_not_the_language():
+    zdf = {"formats": [_f("deu", 720, 10, "main"), _f("deu", 720, 10, "ad"), _f("eng", 720, -1, "ot")]}
+    for f, note in zip(zdf["formats"], ["main", "ad", "ot"]):
+        f["format_note"] = note
+    fmts = stream._progressive(zdf)
+    assert stream.tracks_of(fmts) == ["deu", "deu-audio-description", "eng"]
+    assert stream._in_track(fmts, "deu-audio-description")[0]["url"].endswith("ad_720.mp4")
+    # la descarga busca las dos formas: ARD (idioma) y ZDF (idioma + «ad»)
+    f = stream.format_filter("deu-audio-description")
+    assert "b[language=deu-audio-description][height<=720][ext=mp4]" in f
+    assert "b[language=deu][format_note=ad][height<=720][ext=mp4]" in f
+    assert stream.format_filter("deu;rm -rf") == "" and stream.format_filter("") == ""

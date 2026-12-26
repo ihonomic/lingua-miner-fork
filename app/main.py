@@ -2914,7 +2914,7 @@ _SETTING_TYPES = {
 }
 # Teclas con función fija en el reproductor (ver el handler de app.js)
 _FIXED_KEYS = {"Space", "Enter", "Escape", "Tab", "ArrowLeft", "ArrowRight",
-               "ArrowUp", "ArrowDown", "BracketLeft", "BracketRight", "KeyK",
+               "ArrowUp", "ArrowDown", "BracketLeft", "BracketRight", "KeyK", "KeyL",
                "Digit1", "Digit2", "Digit3", "Digit4", "Digit5"}
 _SETTING_RANGES = {"sub_scale": (0.3, 3.0), "speed_default": (0.25, 3.0),
                    "anki_port": (1, 65535), "rec_min_zipf": (0, 7),

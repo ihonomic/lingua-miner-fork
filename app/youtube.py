@@ -1,6 +1,5 @@
 """yt-dlp download: video (<=720p mp4) + subtitles in the language being studied."""
 import glob
-import re
 from pathlib import Path
 
 from . import config, jobs
@@ -53,13 +52,12 @@ def download(jid: str, url: str, track: str = "") -> dict:
     except Exception:                                  # noqa: BLE001
         lang = "en"
     from . import ytdlp
+    from .stream import format_filter
     opts = {
         **ytdlp.base_opts(),
         # con pista elegida (ARD: audiodescripción…), primero esa; si no está,
         # lo de siempre
-        "format": (f"b[language={track}][height<=720][ext=mp4]/b[language={track}][ext=mp4]/"
-                   if track and re.fullmatch(r"[\w-]+", track) else "")
-                  + "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
+        "format": format_filter(track) + "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
         "outtmpl": str(config.DL_DIR / "%(title).80s-%(id)s.%(ext)s"),
         "writesubtitles": True,
         "writeautomaticsub": True,   # fallback: subs autogenerados de YouTube

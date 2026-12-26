@@ -40,6 +40,7 @@ let SESSION = null, SEGS = [], CARD = null, PAD = { b: 0, a: 0 };
 let STATUS = {};              // lemma -> learning|known|ignored|tracking (ausente = desconocida)
 let CUR = -1;
 let DUAL = false, AUTOPAUSE = false, HIDE_CA = false, HIDE_ES = false;
+let LOOP = -1;                // frase en bucle (L o el botón); -1 = sin bucle
 let OFFSET = 0;               // desfase subtítulo↔media (s); + = subs más tarde
 let CONDENSED = false;        // saltar huecos sin diálogo al reproducir
 let POP = null, HOVER = null;
@@ -855,6 +856,7 @@ function updateComp() {
 $("dual-btn").onclick = () => setDual(!DUAL);
 $("subs-btn").onclick = () => setHideSubs(!HIDE_CA);
 $("autopause-btn").onclick = () => setAutopause(!AUTOPAUSE);
+$("loop-btn").onclick = () => setLoop(LOOP < 0);
 $("condensed-btn").onclick = () => setCondensed(!CONDENSED);
 $("offset-minus").onclick = () => bumpOffset(-0.1);
 $("offset-plus").onclick = () => bumpOffset(0.1);
@@ -882,6 +884,21 @@ function setDual(v) {
 function setAutopause(v) {
   AUTOPAUSE = v;
   $("autopause-btn").classList.toggle("on", v);
+}
+// Bucle: la frase actual se repite hasta volver a pulsar. A/D (o un salto con
+// la barra) cambian la frase del bucle, no lo apagan.
+function setLoop(on) {
+  if (on) {
+    const te = V.currentTime - OFFSET;
+    let i = CUR >= 0 ? CUR : SEGS.findIndex((s) => s.start > te) - 1;
+    if (i < 0) i = SEGS.findIndex((s) => s.start > te);   // antes de la primera
+    if (i < 0 && SEGS.length) i = SEGS.length - 1;          // después de la última
+    if (i < 0) { toast(t("ts.no_sentence"), "err"); return; }
+    LOOP = i;
+    if (te < SEGS[i].start || te > SEGS[i].end) V.currentTime = SEGS[i].start + OFFSET + 0.01;
+    if (V.paused) V.play();
+  } else LOOP = -1;
+  $("loop-btn").classList.toggle("on", LOOP >= 0);
 }
 function setCondensed(v) {
   CONDENSED = v;
@@ -1151,6 +1168,7 @@ function gotoSeg(i) {
   if (!SEGS.length) return;
   const j = Math.min(SEGS.length - 1, Math.max(0, i));
   V.currentTime = SEGS[j].start + OFFSET + 0.01;
+  if (LOOP >= 0) LOOP = j;               // con bucle, A/D cambian la frase repetida
   // actualizar CUR ya: si no, el timeupdate con auto-pausa cree que nos
   // "escapamos" del segmento viejo y rebota al final de este.
   setCur(j);
@@ -1186,7 +1204,9 @@ $("seek").onchange = () => {
   // actualizar CUR ya: si no, la auto-pausa cree que "escapamos" del segmento
   // antiguo y devuelve la reproducción al punto de partida.
   const te = V.currentTime - OFFSET;
-  setCur(SEGS.findIndex((s) => te >= s.start && te <= s.end));
+  const hit = SEGS.findIndex((s) => te >= s.start && te <= s.end);
+  if (LOOP >= 0 && hit >= 0) LOOP = hit;   // con bucle, la frase donde se soltó
+  setCur(hit);
 };
 
 // Auto-pausa sin rebote: al reanudar aparcados en el final del segmento (ahí
@@ -1203,6 +1223,13 @@ V.addEventListener("timeupdate", () => {
   $("time-cur").textContent = fmtTime(t);
   const te = t - OFFSET;                 // tiempo en el reloj de los subtítulos
   const i = SEGS.findIndex((s) => te >= s.start && te <= s.end);
+  // bucle: al pasar el final de la frase, otra vez desde su principio (va
+  // antes que la auto-pausa, que si no pararía en el final)
+  if (LOOP >= 0 && SEGS[LOOP] && !NF_CAPTURING && !V.paused && te >= SEGS[LOOP].end) {
+    V.currentTime = SEGS[LOOP].start + OFFSET + 0.01;
+    setCur(LOOP);
+    return;
+  }
   // mientras asbplayer graba una línea (la reproduce), nada de auto-pausa
   if (AUTOPAUSE && !NF_CAPTURING && !V.paused && CUR >= 0 && i !== CUR) {
     V.pause();
@@ -1610,7 +1637,7 @@ const MODIFIER_CODES = ["ShiftLeft", "ShiftRight", "AltLeft", "AltRight",
   "ControlLeft", "ControlRight", "MetaLeft", "MetaRight"];
 // teclas con función fija en el reproductor (mismo conjunto que _FIXED_KEYS)
 const FIXED_CODES = ["Space", "Enter", "Escape", "Tab", "ArrowLeft", "ArrowRight",
-  "ArrowUp", "ArrowDown", "BracketLeft", "BracketRight", "KeyK",
+  "ArrowUp", "ArrowDown", "BracketLeft", "BracketRight", "KeyK", "KeyL",
   "Digit1", "Digit2", "Digit3", "Digit4", "Digit5"];
 const sentenceKey = () => SETTINGS?.sentence_key || DEFAULT_SENTENCE_KEY;
 // Lo que lleva impreso la tecla en el teclado de quien usa la app: en uno
@@ -1688,6 +1715,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "[") { e.preventDefault(); bumpOffset(-0.1); return; }
   if (e.key === "]") { e.preventDefault(); bumpOffset(0.1); return; }
   if (k === "k") { setCondensed(!CONDENSED); return; }
+  if (k === "l" && !KEY2ACTION.l) { setLoop(LOOP < 0); return; }
   if (e.key === "ArrowUp") { e.preventDefault(); sentenceToAnki(true); return; }
   // teclas de letra remapeables (⚙️) + flechas fijas
   const act = KEY2ACTION[k] ||
