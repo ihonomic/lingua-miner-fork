@@ -565,6 +565,19 @@ button.small { font-size: 12px; padding: 6px 10px; }
 #quality-menu[hidden] { display: none; }
 #quality-menu button { font-size: 12.5px; padding: 6px 14px; border-radius: 8px; }
 #quality-menu button.on { background: var(--vio); color: #14102b; border-color: transparent; }
+/* pistas de audio (ARD: normal, Klare Sprache, audiodescripción, original) */
+#track-wrap { position: relative; display: inline-flex; }
+#track-menu {
+  position: absolute; bottom: 44px; left: 50%; transform: translateX(-50%);
+  background: var(--panel2); border: 1px solid var(--line); border-radius: 12px;
+  padding: 5px; display: flex; flex-direction: column; gap: 3px; z-index: 40;
+  box-shadow: 0 10px 30px #00000099; white-space: nowrap;
+}
+#track-menu[hidden] { display: none; }
+#track-menu button { font-size: 12.5px; padding: 6px 14px; border-radius: 8px; text-align: left; }
+#track-menu button.on { background: var(--vio); color: #14102b; border-color: transparent; }
+.track-choices { display: flex; flex-direction: column; gap: 6px; margin: 10px 0 4px; }
+.track-choices button { text-align: left; }
 
 /* ---------- dashboard estadísticas (tipo Migaku) ---------- */
 .kpi-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 6px 0 16px; }

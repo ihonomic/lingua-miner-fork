@@ -354,10 +354,34 @@ $("file-input").onchange = async (e) => {
 $("yt-btn").onclick = async () => {
   const url = $("yt-url").value.trim();
   if (!url) return;
-  const { job_id } = await api("/api/sessions/youtube", { method: "POST", body: JSON.stringify({ url }) });
+  // varias pistas de audio (ARD: normal, Klare Sprache, audiodescripción…):
+  // se elige antes de descargar, porque el archivo solo lleva una
+  showProgress(0.2, t("track.checking"));
+  const tr = await api("/api/url-tracks?url=" + encodeURIComponent(url)).catch(() => ({}));
+  hideProgress();
+  let track = "";
+  if ((tr.tracks || []).length > 1) {
+    track = await chooseTrack(tr.tracks);
+    if (track === null) return;                    // cancelado
+  }
+  const { job_id } = await api("/api/sessions/youtube", { method: "POST", body: JSON.stringify({ url, track }) });
   const res = await pollJob(job_id, t("job.yt"));
   if (res) openSession(res.session_id);
 };
+
+// diálogo de pistas: resuelve con el código elegido, o null si se cancela
+function chooseTrack(tracks) {
+  return new Promise((resolve) => {
+    const dlg = $("track-dlg");
+    let picked = null;
+    $("track-choices").innerHTML = tracks
+      .map((c, i) => `<button type="button" data-t="${esc(c)}" class="${i === 0 ? "primary" : ""}">${esc(trackLabel(c))}</button>`).join("");
+    for (const b of $("track-choices").querySelectorAll("button"))
+      b.onclick = () => { picked = b.dataset.t; dlg.close(); };
+    dlg.addEventListener("close", () => resolve(picked), { once: true });
+    dlg.showModal();
+  });
+}
 
 $("url-btn").onclick = async () => {
   const url = $("yt-url").value.trim();
@@ -518,6 +542,7 @@ async function openSession(sid, opts = {}) {
     await loadStreamUrl(sid, 0);        // URL fresca (las de yt-dlp caducan)
   } else {
     $("quality-btn").hidden = true;
+    $("track-btn").hidden = true;
     await setVideoSrc(s.media_url, s.is_hls);   // enlace directo (mp4 o HLS)
   }
   // preferencias por defecto de la configuración
@@ -552,6 +577,7 @@ function renderSeekMarks() {
 }
 // ---------- streaming (URL fresca + calidad + auto-bajada) ----------
 let STREAM_HEIGHTS = [], STREAM_H = 0, STALLS = [];
+let STREAM_TRACKS = [], STREAM_TRACK = "";
 
 // Reproducir HLS (.m3u8) en cualquier plataforma: Safari/WKWebView lo hace
 // nativo; Chrome/Firefox/Android necesitan hls.js (se carga solo si hace falta,
@@ -599,22 +625,51 @@ function stopPlayback() {
   try { V.load(); } catch (e) {}        // suelta el búfer y corta la descarga
 }
 
-async function loadStreamUrl(sid, height) {
+async function loadStreamUrl(sid, height, track) {
   showProgress(0.5, t("ts.loading_video"));
-  const r = await api(`/api/sessions/${sid}/stream-url?height=${height || 0}`);
+  const q = track === undefined ? "" : `&track=${encodeURIComponent(track)}`;
+  const r = await api(`/api/sessions/${sid}/stream-url?height=${height || 0}${q}`);
   hideProgress();
   if (r.error) { showProgress(1, errMsg(r), true); return; }
   const at = V.currentTime || 0, playing = !V.paused;
   STREAM_HEIGHTS = r.is_hls ? [] : (r.heights || []);   // HLS: ABR automático
   STREAM_H = r.height || 0;
+  STREAM_TRACKS = r.tracks || []; STREAM_TRACK = r.track || "";
   await setVideoSrc(r.url, r.is_hls);
-  if (height) {   // cambio de calidad: preservar el punto
+  if (height || track !== undefined) {   // cambio de calidad o de pista: preservar el punto
     V.addEventListener("loadedmetadata", () => {
       V.currentTime = at; if (playing) V.play();
     }, { once: true });
   }
   renderQualityMenu();
+  renderTrackMenu();
 }
+
+// «deu-audio-description» → «Alemán · Audiodescripción» (en el idioma de la interfaz)
+function trackLabel(code) {
+  const [base, ...rest] = String(code || "").split("-");
+  let name = base;
+  try { name = new Intl.DisplayNames([UILANG], { type: "language" }).of(base) || base; } catch (e) {}
+  name = name.charAt(0).toUpperCase() + name.slice(1);
+  const kind = rest.join("-");
+  const extra = { "audio-description": t("track.ad"), "speech-optimized": t("track.clear") }[kind] || kind;
+  return extra ? `${name} · ${extra}` : name;
+}
+
+function renderTrackMenu() {
+  const btn = $("track-btn");
+  if (STREAM_TRACKS.length < 2) { btn.hidden = true; $("track-menu").hidden = true; return; }
+  btn.hidden = false;
+  btn.title = t("tip.track") + ": " + trackLabel(STREAM_TRACK);
+  $("track-menu").innerHTML = STREAM_TRACKS
+    .map((c) => `<button data-t="${esc(c)}" class="${c === STREAM_TRACK ? "on" : ""}">${esc(trackLabel(c))}</button>`).join("");
+  for (const b of $("track-menu").querySelectorAll("button"))
+    b.onclick = () => {
+      $("track-menu").hidden = true;
+      if (b.dataset.t !== STREAM_TRACK) loadStreamUrl(SESSION.id, STREAM_H, b.dataset.t);
+    };
+}
+$("track-btn").onclick = () => { $("track-menu").hidden = !$("track-menu").hidden; };
 
 function renderQualityMenu() {
   const btn = $("quality-btn");
@@ -648,6 +703,7 @@ $("back").onclick = () => {
   stopPlayback();
   if (document.fullscreenElement) document.exitFullscreen();
   $("quality-menu").hidden = true;
+  $("track-menu").hidden = true;
   $("video-col").classList.remove("fake-fs");
   $("player").hidden = true; $("home").hidden = false;
   $("card-panel").hidden = true; $("word-pop").hidden = true;

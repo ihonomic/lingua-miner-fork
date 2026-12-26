@@ -1037,20 +1037,36 @@ def stream_session(req: UrlReq):
 
 
 @app.get("/api/sessions/{sid}/stream-url")
-def session_stream_url(sid: str, height: int = 0):
-    """URL fresca de stream (las de yt-dlp caducan) + alturas disponibles."""
+def session_stream_url(sid: str, height: int = 0, track: str | None = None):
+    """URL fresca de stream (las de yt-dlp caducan) + alturas disponibles +
+    pistas de audio (ARD: normal, «Klare Sprache», audiodescripción…)."""
     s = db.get_session(CON, sid)
     if not s or s["source_type"] != "stream":
         return _err("err.not_stream", "no es una sesión de streaming")
+    want = s.get("stream_track") or "" if track is None else track
     url, heights, is_hls = stream.stream_url(s["page_url"],
-                                             height or s["stream_height"])
+                                             height or s["stream_height"], want)
     if not url:
         return _err("err.link_gone",
                     "el enlace ya no está disponible o cambió", 502)
     if height and height != s["stream_height"]:
         db.set_stream_height(CON, sid, height)
+    tracks = stream.resolve(s["page_url"]).get("tracks") or []
+    if track is not None and track != (s.get("stream_track") or ""):
+        db.set_stream_track(CON, sid, track)
     return {"url": url, "height": height or s["stream_height"],
-            "heights": heights, "is_hls": is_hls}
+            "heights": heights, "is_hls": is_hls,
+            "tracks": tracks, "track": want if want in tracks else (tracks[0] if tracks else "")}
+
+
+@app.get("/api/url-tracks")
+def url_tracks(url: str):
+    """Las pistas de audio de una página antes de descargarla; [] si hay una
+    sola o no se puede saber (la descarga sigue igual que siempre)."""
+    try:
+        return {"tracks": stream.resolve(url).get("tracks") or []}
+    except Exception:                                   # noqa: BLE001
+        return {"tracks": []}
 
 
 def _find_sidecar_subs(path: Path) -> Path | None:
@@ -1063,6 +1079,7 @@ def _find_sidecar_subs(path: Path) -> Path | None:
 
 class YoutubeReq(BaseModel):
     url: str
+    track: str = ""            # pista de audio elegida ('' = la del sitio)
 
 
 @app.post("/api/sessions/youtube")
@@ -1070,7 +1087,7 @@ def youtube_import(req: YoutubeReq):
     from . import youtube
 
     def work(jid):
-        info = youtube.download(jid, req.url)
+        info = youtube.download(jid, req.url, req.track)
         playable = media.ensure_browser_playable(
             Path(info["media_path"]), config.DL_DIR)
         sid = db.create_session(
@@ -1132,7 +1149,8 @@ def do_transcribe(sid: str, req: TranscribeReq):
             src = s["media_path"]
             if s.get("source_type") == "stream" and s.get("page_url"):
                 fresh, _, _ = stream.stream_url(s["page_url"],
-                                                s.get("stream_height") or 0)
+                                                s.get("stream_height") or 0,
+                                                s.get("stream_track") or "")
                 if fresh:
                     src = fresh
             segs = T.transcribe(jid, src, req.model,
@@ -1161,7 +1179,8 @@ def do_condensed(sid: str):
         src = s["media_path"]
         if s.get("source_type") == "stream" and s.get("page_url"):
             fresh, _, _ = stream.stream_url(s["page_url"],
-                                            s.get("stream_height") or 0)
+                                            s.get("stream_height") or 0,
+                                            s.get("stream_track") or "")
             if fresh:
                 src = fresh
         ranges = [(g["start"], g["end"]) for g in segs
@@ -1659,7 +1678,8 @@ def _build_preview(s: dict, segment_index: int, selection: str,
     # los streams tienen URL caducable: re-resolver una fresca para ffmpeg
     src = s["media_path"]
     if s.get("source_type") == "stream" and s.get("page_url"):
-        fresh, _, _ = stream.stream_url(s["page_url"], s.get("stream_height") or 0)
+        fresh, _, _ = stream.stream_url(s["page_url"], s.get("stream_height") or 0,
+                                        s.get("stream_track") or "")
         if fresh:
             src = fresh
 

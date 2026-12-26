@@ -1,5 +1,6 @@
 """yt-dlp download: video (<=720p mp4) + subtitles in the language being studied."""
 import glob
+import re
 from pathlib import Path
 
 from . import config, jobs
@@ -29,7 +30,7 @@ def progress_of(d: dict) -> tuple[float | None, str, tuple]:
     return None, "job.dl_mb", (f"{done / 1e6:.1f}",)
 
 
-def download(jid: str, url: str) -> dict:
+def download(jid: str, url: str, track: str = "") -> dict:
     import yt_dlp
 
     def hook(d):
@@ -54,7 +55,11 @@ def download(jid: str, url: str) -> dict:
     from . import ytdlp
     opts = {
         **ytdlp.base_opts(),
-        "format": "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
+        # con pista elegida (ARD: audiodescripción…), primero esa; si no está,
+        # lo de siempre
+        "format": (f"b[language={track}][height<=720][ext=mp4]/b[language={track}][ext=mp4]/"
+                   if track and re.fullmatch(r"[\w-]+", track) else "")
+                  + "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
         "outtmpl": str(config.DL_DIR / "%(title).80s-%(id)s.%(ext)s"),
         "writesubtitles": True,
         "writeautomaticsub": True,   # fallback: subs autogenerados de YouTube

@@ -74,6 +74,10 @@ def connect(path: Path) -> "sqlshare.Locked":
     if "stream_height" not in cols:
         con.execute("ALTER TABLE sessions ADD COLUMN stream_height INTEGER "
                     "NOT NULL DEFAULT 0")
+    # migración pistas de audio: la elegida en el reproductor ('' = la preferida)
+    if "stream_track" not in cols:
+        con.execute("ALTER TABLE sessions ADD COLUMN stream_track TEXT NOT NULL "
+                    "DEFAULT ''")
     # migración reanudar: segundos donde se dejó el video la última vez
     if "resume_pos" not in cols:
         con.execute("ALTER TABLE sessions ADD COLUMN resume_pos REAL "
@@ -157,6 +161,13 @@ def delete_session(con, sid):
     with LOCK:
         con.execute("DELETE FROM cards WHERE session_id=?", (sid,))
         con.execute("DELETE FROM sessions WHERE id=?", (sid,))
+        con.commit()
+
+
+def set_stream_track(con, sid, track):
+    with LOCK:
+        con.execute("UPDATE sessions SET stream_track=?, updated_at=? WHERE id=?",
+                    (track, _now(), sid))
         con.commit()
 
 

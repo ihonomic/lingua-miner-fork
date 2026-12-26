@@ -58,15 +58,43 @@ def _progressive(info: dict) -> list[dict]:
             continue                     # explícitamente pista suelta
         out.append({"height": f.get("height") or 0,
                     "label": f.get("format_note") or f"{f.get('height')}p",
-                    "url": f["url"]})
-    # dedupe por altura (quedarse con el primero)
+                    "url": f["url"],
+                    # pista de audio: la ARD sirve cada altura 4 veces (normal,
+                    # «Klare Sprache», audiodescripción, original); antes ganaba
+                    # la primera de la lista, «Klare Sprache»
+                    "track": f.get("language") or "",
+                    "pref": f.get("language_preference") or 0})
+    # dedupe por (pista, altura), quedándose con el primero
     seen, uniq = set(), []
     for f in sorted(out, key=lambda x: x["height"]):
-        if f["height"] in seen:
+        if (f["track"], f["height"]) in seen:
             continue
-        seen.add(f["height"])
+        seen.add((f["track"], f["height"]))
         uniq.append(f)
     return uniq
+
+
+def tracks_of(formats: list[dict]) -> list[str]:
+    """Las pistas de audio de unos formatos, la preferida primero (la que el
+    sitio marca con más language_preference: en la ARD, el sonido normal).
+    Una sola pista (o sin etiquetar) = lista vacía: no hay nada que elegir."""
+    best: dict[str, int] = {}
+    for f in formats:
+        t = f.get("track") or ""
+        best[t] = max(best.get(t, -10**6), f.get("pref") or 0)
+    if len(best) < 2 or "" in best:
+        return []
+    return sorted(best, key=lambda t: -best[t])
+
+
+def _in_track(formats: list[dict], track: str) -> list[dict]:
+    """Los formatos de una pista (la preferida si no se pide o no existe)."""
+    tracks = tracks_of(formats)
+    if not tracks:
+        return formats
+    if track not in tracks:
+        track = tracks[0]
+    return [f for f in formats if f.get("track") == track]
 
 
 def _bare_file(f: dict) -> bool:
@@ -289,15 +317,17 @@ def _resolve_with(url: str, lang: str, args: dict | None) -> dict:
         if has_video:
             return {"needs_download": True, "title": info.get("title") or url}
         return {}
-    if not is_hls and _forbidden(formats[-1]["url"]):
+    if not is_hls and _forbidden(_in_track(formats, "")[-1]["url"]):
         # El HLS ya se probó en _browser_can_load; esto cubre mp4 y audio.
         return {"blocked": True, "title": info.get("title") or url}
     subs_url, subs_auto = _subs_url(info, lang)
+    best = _in_track(formats, "")
     return {"title": info.get("title") or url,
             "duration": float(info.get("duration") or 0),
             "formats": formats,
-            "best_url": formats[-1]["url"],
-            "best_height": formats[-1]["height"],
+            "tracks": tracks_of(formats),
+            "best_url": best[-1]["url"],
+            "best_height": best[-1]["height"],
             "is_hls": is_hls, "is_audio": is_audio,
             "subs_url": subs_url, "subs_auto": subs_auto}
 
@@ -342,13 +372,14 @@ def resolve(url: str) -> dict:
     return fail
 
 
-def stream_url(url: str, height: int = 0) -> tuple[str, list[dict], bool]:
-    """URL fresca para la altura pedida (o la mejor) + alturas + si es HLS."""
+def stream_url(url: str, height: int = 0, track: str = "") -> tuple[str, list[dict], bool]:
+    """URL fresca para la altura pedida (o la mejor) de la pista de audio
+    pedida (o la preferida) + alturas + si es HLS."""
     r = resolve(url)
     if not r or r.get("needs_download") or r.get("blocked"):
         return "", [], False
-    fmts = r["formats"]
-    chosen = r["best_url"]
+    fmts = _in_track(r["formats"], track)
+    chosen = fmts[-1]["url"]
     if height:
         exact = [f for f in fmts if f["height"] == height]
         if exact:
