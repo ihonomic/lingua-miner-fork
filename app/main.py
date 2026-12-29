@@ -1327,8 +1327,8 @@ def _definition(selection: str, lemma: str, pos: str, sentence: str = "") -> str
 
 
 def _explain_keys(sentence: str) -> str:
-    """Tarjeta de frase entera: Claude elige y explica sus 1-3 palabras clave,
-    una por línea (con el mismo ajuste que _explain_word)."""
+    """Tarjeta de frase entera: Claude elige y explica sus palabras clave,
+    una por línea (antes, si había erratas, «Fixed: frase corregida») (con el mismo ajuste que _explain_word)."""
     if (not sentence or _settings().get("translator") != "claude"
             or not translate.claude_ready()):
         return ""
@@ -1748,6 +1748,11 @@ def _build_preview(s: dict, segment_index: int, selection: str,
               if languages.spanish_sources_active() and not whole else [])
     frase_es = _sentence_es(frase)
     word_es = info["word_es"]
+    definicio = explain.result()
+    if whole:            # Claude arregla las erratas del subtítulo («kregt» → «kriegt»)
+        fixed, definicio = translate.split_fixed(definicio, frase)
+        if fixed:
+            frase = selection = fixed
     return {
         "paraula": selection,
         "lema": lemma, "pos": pos, "headword": info["headword"],
@@ -1757,8 +1762,8 @@ def _build_preview(s: dict, segment_index: int, selection: str,
         "frase": frase,
         "frase_es": frase_es,
         # una frase entera no tiene lema ni entrada en el diccionario
-        "definicio": explain.result() if whole else _with_explanation(
-            explain.result(), _definition_text(selection, lemma, pos)),
+        "definicio": definicio if whole else _with_explanation(
+            definicio, _definition_text(selection, lemma, pos)),
         "exemples": ("" if whole
                      else "\n".join(_examples_for(lemma, s["id"], frase))),
         "freq_zipf": z, "freq_rank": "" if whole else nlp.freq_badge(z),
@@ -1806,6 +1811,11 @@ def _text_preview(s: dict, segs: list, idx: int, selection: str,
               if languages.spanish_sources_active() and not whole else [])
     frase_es = _sentence_es(frase)
     word_es = info["word_es"]
+    definicio = explain.result()
+    if whole:            # Claude arregla las erratas del subtítulo («kregt» → «kriegt»)
+        fixed, definicio = translate.split_fixed(definicio, frase)
+        if fixed:
+            frase = selection = fixed
     return {
         "paraula": selection,
         "lema": lemma, "pos": pos, "headword": info["headword"],
@@ -1814,8 +1824,8 @@ def _text_preview(s: dict, segs: list, idx: int, selection: str,
         "active": _active_sense(senses[:8], frase_es, word_es),
         "frase": frase,
         "frase_es": frase_es,
-        "definicio": explain.result() if whole else _with_explanation(
-            explain.result(), _definition_text(selection, lemma, pos)),
+        "definicio": definicio if whole else _with_explanation(
+            definicio, _definition_text(selection, lemma, pos)),
         "exemples": ("" if whole
                      else "\n".join(_examples_for(lemma, s["id"], frase))),
         "freq_zipf": z, "freq_rank": "" if whole else nlp.freq_badge(z),

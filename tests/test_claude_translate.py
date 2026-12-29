@@ -70,7 +70,24 @@ def test_sentence_cards_get_the_key_words():
         k.assert_called_once_with("Ihr werft euch in Schale.", True)
     assert main._explain_keys("Ihr werft euch in Schale.") == ""     # sin Claude
     p = translate.claude_key_words_prompt("Deutsch", "English")
-    assert "1 to 3" in p and "into" not in p
+    assert "every word" in p and "Fixed:" in p and "into" not in p
+
+
+def test_claude_fixes_subtitle_typos_on_sentence_cards():
+    frase = "Dein Hannchen kregt keine Muschis."
+    reply = "Fixed: Dein Hannchen kriegt keine Muschis.\nkriegt (etwas kriegen): etwas bekommen"
+    assert translate.split_fixed(reply, frase) == (
+        "Dein Hannchen kriegt keine Muschis.", "kriegt (etwas kriegen): etwas bekommen")
+    # sin errata: tal cual
+    assert translate.split_fixed("a (b): c", frase) == ("", "a (b): c")
+    # Claude reescribió la frase: no vale como corrección
+    assert translate.split_fixed("Fixed: Er bekommt nie Frauen ab.\na (b): c", frase) == ("", "a (b): c")
+    # claude_key_words deja la línea Fixed delante y ya no corta en 3
+    many = "Fixed: x\n" + "\n".join(f"w{i} (f{i}): m{i}" for i in range(6))
+    with patch("app.translate._ask_claude", return_value=many), \
+            patch("app.languages.profile", return_value={"name": "Deutsch"}):
+        out = translate.claude_key_words("x")
+    assert out.splitlines()[0] == "Fixed: x" and len(out.splitlines()) == 7
 
 
 def test_the_word_from_the_sentence_is_bold_in_the_definition():

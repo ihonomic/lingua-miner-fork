@@ -657,11 +657,23 @@ function trackLabel(code) {
   return extra ? `${name} · ${extra}` : name;
 }
 
+// «deu» → «DE», «deu-audio-description» → «AD», «deu-speech-optimized» → «DE+»
+function trackShort(code) {
+  const [base, ...rest] = String(code || "").split("-");
+  const kind = rest.join("-");
+  if (kind === "audio-description") return "AD";
+  const iso2 = { deu: "DE", ger: "DE", eng: "EN", fra: "FR", fre: "FR", spa: "ES",
+                 cat: "CA", ita: "IT", por: "PT", nld: "NL", dut: "NL" }[base];
+  return (iso2 || base.toUpperCase()) + (kind ? "+" : "");
+}
+
 function renderTrackMenu() {
   const btn = $("track-btn");
   if (STREAM_TRACKS.length < 2) { btn.hidden = true; $("track-menu").hidden = true; return; }
   btn.hidden = false;
   btn.title = t("tip.track") + ": " + trackLabel(STREAM_TRACK);
+  // texto en el botón («DE», «AD»): solo con el altavoz parecía el volumen
+  $("track-short").textContent = trackShort(STREAM_TRACK);
   $("track-menu").innerHTML = STREAM_TRACKS
     .map((c) => `<button data-t="${esc(c)}" class="${c === STREAM_TRACK ? "on" : ""}">${esc(trackLabel(c))}</button>`).join("");
   for (const b of $("track-menu").querySelectorAll("button"))

@@ -341,8 +341,14 @@ def claude_key_words_prompt(learn: str, base: str, simple: bool = True) -> str:
     """Tarjeta de frase entera: Claude elige las palabras que hay que aprender."""
     return (
         f"Someone learning {learn} (level B1-B2) saved this whole sentence as a flashcard.\n"
-        "Pick the 1 to 3 words or expressions in it that are most worth learning: idioms, "
-        "less common words, words used in a special sense. Skip easy everyday words and names.\n"
+        "Pick every word or expression in it that is worth learning: idioms, slang, less "
+        "common words, words used in a special sense. As many as there are (none if all are "
+        "easy). Skip easy everyday words and names.\n"
+        "Subtitles often have spelling or transcription mistakes (e.g. \"kregt\" for "
+        "\"kriegt\"). If this sentence has any, start your reply with one line: "
+        "Fixed: <the whole sentence, corrected>. Fix only real mistakes; keep slang, dialect, "
+        "word order and the speaker's own grammar. Then explain the words in their corrected "
+        "spelling.\n"
         "Reply with one line per pick, nothing else:\n" + _FORMAT + _meaning(learn, base, simple) +
         _example(simple))
 
@@ -358,4 +364,27 @@ def claude_key_words(sentence: str, simple: bool = True) -> str:
     out = _ask_claude(claude_key_words_prompt(learn, base, simple), sentence,
                       ("keys", sentence, languages.active_code(), languages.base_code(), simple),
                       lines=True)
-    return "\n".join([l for l in out.splitlines() if WORD_LINE.match(l)][:3])
+    lines = out.splitlines()
+    fixed = [l for l in lines[:1] if FIXED_LINE.match(l)]
+    return "\n".join(fixed + [l for l in lines if WORD_LINE.match(l)][:_MAX_KEYS])
+
+
+_MAX_KEYS = 8          # tope de seguridad; antes eran 3 y se quedaban palabras fuera
+FIXED_LINE = re.compile(r"^Fixed:\s*(?P<sentence>.+)$")
+
+
+def split_fixed(text: str, sentence: str) -> tuple[str, str]:
+    """(frase corregida o '', explicaciones) de la respuesta de claude_key_words.
+    La corrección solo vale si es la misma frase con erratas arregladas: si
+    Claude la reescribió (se parece menos de un 80 %), se ignora."""
+    import difflib
+    lines = (text or "").splitlines()
+    m = FIXED_LINE.match(lines[0]) if lines else None
+    if not m:
+        return "", text or ""
+    rest = "\n".join(lines[1:])
+    fixed = m["sentence"].strip()
+    if fixed == sentence.strip() or difflib.SequenceMatcher(
+            None, fixed.lower(), sentence.lower()).ratio() < 0.8:
+        return "", rest
+    return fixed, rest

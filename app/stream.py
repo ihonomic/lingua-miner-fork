@@ -57,7 +57,9 @@ def _progressive(info: dict) -> list[dict]:
         if f.get("acodec") == "none" or f.get("vcodec") == "none":
             continue                     # explícitamente pista suelta
         out.append({"height": f.get("height") or 0,
-                    "label": f.get("format_note") or f"{f.get('height')}p",
+                    # la altura, no format_note: en la ZDF la nota es la
+                    # pista («main», «ad»), no la calidad
+                    "label": f"{f.get('height')}p",
                     "url": f["url"],
                     # pista de audio: la ARD sirve cada altura 4 veces (normal,
                     # «Klare Sprache», audiodescripción, original); antes ganaba
